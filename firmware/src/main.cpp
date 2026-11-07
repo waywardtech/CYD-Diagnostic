@@ -12,6 +12,7 @@
 #include "config.h"
 #include "display.h"
 #include "model.h"
+#include "probe.h"
 #include "protocol.h"
 #include "selftest.h"
 #include "state.h"
@@ -74,6 +75,9 @@ int nthPopulatedGroup(const Context& context, int ordinal) {
 }
 
 void goTo(View next) {
+  // An autobaud pass can leave the port at something other than 115200, and
+  // the agent link only speaks at 115200. Leaving the probe puts it back.
+  if (view == View::PROBE && next != View::PROBE) probeRestoreBaud();
   view = next;
   uiResetScroll();
   uiRender();
@@ -86,6 +90,11 @@ void returnToLive() {
 }
 
 void handleDashboardTouch(int x, int y) {
+  // While the panel is offering the probe, the prompt line is a button.
+  if (uiProbeOffered() && y >= SUBTITLE_Y - 4 && y < CONTENT_Y) {
+    goTo(View::PROBE);
+    return;
+  }
   int tile = uiTileHit(x, y);
   if (tile >= 0) {
     selectedMetric = uiTileMetric(tile);
@@ -190,14 +199,44 @@ void handleHistoryTouch(int x, int y) {
 
 void handleMenuTouch(int x, int y) {
   if (uiNavHit(x, y) == 0) { goTo(View::DASHBOARD); return; }
-  int row = uiRowHit(y, uiListTop(), ROW_H, 6);
+  int row = uiRowHit(y, uiListTop(), ROW_H, 7);
   switch (row) {
     case 0: requestInventory(); goTo(View::DEVICE_GROUPS_VIEW); break;
     case 1: requestDiagnostics(); goTo(View::DIAGNOSTICS); break;
-    case 2: storageListSessions(); goTo(View::HISTORY); break;
-    case 3: goTo(View::SETTINGS); break;
-    case 4: goTo(View::EVENTS); break;
-    case 5: if (reviewingHistory) returnToLive(); break;
+    case 2: goTo(View::PROBE); break;
+    case 3: storageListSessions(); goTo(View::HISTORY); break;
+    case 4: goTo(View::SETTINGS); break;
+    case 5: goTo(View::EVENTS); break;
+    case 6: if (reviewingHistory) returnToLive(); break;
+    default: break;
+  }
+}
+
+void handleProbeTouch(int x, int y) {
+  int nav = uiNavHit(x, y);
+  switch (nav) {
+    case 0: goTo(View::DASHBOARD); break;
+    case 1:
+      // Blocking for about a second while the UART counts pulse widths, so
+      // say what is happening rather than appearing to freeze.
+      uiProbeBusy("SAMPLING LINE...");
+      probeAutobaud();
+      probeTick();
+      uiRender();
+      break;
+    case 2:
+      uiProbeBusy("POKING...");
+      probePoke();
+      probeTick();
+      uiRender();
+      break;
+    case 3: {
+      const char* saved = probeSave();
+      uiProbeBusy(saved != nullptr ? saved : "NO MICROSD CARD");
+      delay(900);
+      uiRender();
+      break;
+    }
     default: break;
   }
 }
@@ -232,6 +271,7 @@ void handleTouch() {
     case View::MENU: handleMenuTouch(x, y); break;
     case View::EVENTS: if (uiNavHit(x, y) == 0) goTo(View::MENU); break;
     case View::SETTINGS: handleSettingsTouch(x, y); break;
+    case View::PROBE: handleProbeTouch(x, y); break;
     default: break;
   }
 }
@@ -239,8 +279,11 @@ void handleTouch() {
 // A record arriving from the host is logged verbatim and then applied.
 void consumeLine(const char* line) {
   ++hostLink.lines;
+  probeLine(line, strlen(line));
   RecordKind kind = handleLine(line, live, true);
   if (kind == RecordKind::NONE) return;
+  // Something spoke our protocol, so the probe has nothing left to identify.
+  probeAgentSeen();
 
   if (kind == RecordKind::HELLO) {
     // handleLine() has already cleared the stale context for us.
@@ -265,6 +308,7 @@ void pumpSerial() {
     int value = Serial.read();
     if (value < 0) break;
     ++hostLink.bytes;
+    probeByte(static_cast<uint8_t>(value));
     char c = static_cast<char>(value);
     if (c == '\n') {
       lineBuffer[lineLength] = '\0';
@@ -294,6 +338,11 @@ void requestHelloIfSilent() {
 }  // namespace
 
 void setup() {
+  // Before anything else: read the RTC no-init block while it still reflects
+  // the reset we just came out of. This is what tells the port probe whether
+  // a host opened the serial port, and it must happen before Serial.begin().
+  probeBegin();
+
   // The RX buffer must be sized before the driver starts, and it needs to hold
   // a full 900-byte record plus whatever arrives while a repaint is in flight.
   Serial.setRxBufferSize(2048);
@@ -332,6 +381,7 @@ void loop() {
   handleTouch();
   updateLinkState();
   requestHelloIfSilent();
+  probeTick();
 
   // Repaint moving values at a fixed ceiling rather than once per record, so a
   // fast agent cannot drive the panel faster than it can draw.
@@ -339,6 +389,12 @@ void loop() {
   if ((view == View::DASHBOARD || view == View::DETAIL) && now - lastValueRefresh >= REDRAW_MIN_MS) {
     lastValueRefresh = now;
     uiRefreshValues();
+  }
+  // The probe screen is live too: byte counters and the capture window move
+  // without any record arriving.
+  if (view == View::PROBE && now - lastValueRefresh >= 500) {
+    lastValueRefresh = now;
+    uiRender();
   }
   if (now - lastFlushAt >= 30000) {
     lastFlushAt = now;

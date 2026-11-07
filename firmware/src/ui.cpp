@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "display.h"
+#include "probe.h"
 #include "protocol.h"
 #include "selftest.h"
 #include "wifi_portal.h"
@@ -248,6 +249,7 @@ uint16_t viewAccent() {
     case View::MENU:
     case View::EVENTS: return COL_GREEN;
     case View::SETTINGS: return COL_CYAN;
+    case View::PROBE: return COL_YELLOW;
     default: return COL_PALE;
   }
 }
@@ -268,6 +270,7 @@ const char* viewCode() {
     case View::MENU: return "CMD";
     case View::EVENTS: return "EVT";
     case View::SETTINGS: return "COM";
+    case View::PROBE: return "PRB";
     default: return "---";
   }
 }
@@ -385,6 +388,13 @@ void dashboardSubtitle(char* out, size_t size) {
   const Context& context = displayed();
   const HostInfo& host = context.host;
   if (!host.valid) {
+    // After a while of silence, stop repeating the obvious and offer to find
+    // out what the cable is actually connected to.
+    if (uiProbeOffered()) {
+      snprintf(out, size, probeReport.totalBytes > 0 ? "UNKNOWN TRAFFIC - TAP TO PROBE"
+                                                     : "NO DATA - TAP TO PROBE PORT");
+      return;
+    }
     snprintf(out, size, "NO HOST - START THE AGENT");
     return;
   }
@@ -422,7 +432,9 @@ void renderDashboard() {
   char subtitle[96];
   dashboardSubtitle(subtitle, sizeof(subtitle));
   drawHeader("SYSTEM INSPECTOR");
-  drawSubtitle(subtitle, displayed().healthCount > 0 ? COL_AMBER : COL_PALE);
+  drawSubtitle(subtitle, displayed().healthCount > 0 ? COL_AMBER
+               : uiProbeOffered()                    ? COL_YELLOW
+                                                     : COL_PALE);
   for (int i = 0; i < 6; ++i) drawTile(i);
   drawDashboardSummary();
   drawNav();
@@ -432,7 +444,9 @@ void refreshDashboard() {
   for (int i = 0; i < 6; ++i) drawTile(i);
   char subtitle[96];
   dashboardSubtitle(subtitle, sizeof(subtitle));
-  drawSubtitle(subtitle, displayed().healthCount > 0 ? COL_AMBER : COL_PALE);
+  drawSubtitle(subtitle, displayed().healthCount > 0 ? COL_AMBER
+               : uiProbeOffered()                    ? COL_YELLOW
+                                                     : COL_PALE);
   drawDashboardSummary();
   // The link window changes without any record arriving, so repaint it too.
   const char* state = reviewingHistory ? "SAVED" : linkLabel();
@@ -838,10 +852,10 @@ void renderHistory() {
 // --------------------------------------------------------------------- menu
 
 const char* kMenuRows[] = {
-    "RESCAN DEVICES", "RUN DIAGNOSTIC",  "SESSION HISTORY",
+    "RESCAN DEVICES",   "RUN DIAGNOSTIC", "PROBE THIS PORT", "SESSION HISTORY",
     "WI-FI / RESEARCH", "DEVICE CHANGES", "RETURN TO LIVE",
 };
-const char* kMenuCodes[] = {"DEV", "DGN", "LOG", "COM", "EVT", "SYS"};
+const char* kMenuCodes[] = {"DEV", "DGN", "PRB", "LOG", "COM", "EVT", "SYS"};
 constexpr int MENU_ROWS = sizeof(kMenuRows) / sizeof(kMenuRows[0]);
 
 // The menu is six solid blocks of colour. Of everything on the panel this is
@@ -853,12 +867,14 @@ void renderMenu() {
   for (int row = 0; row < MENU_ROWS; ++row) {
     int y = CONTENT_Y + row * ROW_H;
     bool enabled = true;
-    if (row == 5) enabled = reviewingHistory;
+    if (row == 6) enabled = reviewingHistory;
     if (row <= 1)
       enabled = hostLink.state == LinkState::LIVE || hostLink.state == LinkState::STALE;
     if (enabled) {
+      // The probe is the one command that is most useful when nothing else
+      // works, so it keeps its own colour and is never greyed out.
       slabCoded(4, y, SCREEN_W - 8, ROW_H - 4, kMenuRows[row], kMenuCodes[row],
-                COL_GREEN);
+                row == 2 ? COL_YELLOW : COL_GREEN);
     } else {
       // Disabled rows are drawn, not hidden: the operator should see that the
       // command exists and know why it is unavailable.
@@ -956,6 +972,105 @@ void renderSettings() {
   drawNav();
 }
 
+
+// ------------------------------------------------------------------- probe
+
+// The verdict hue follows the strength of the finding, not a fixed screen
+// colour: a port that turns out to be a host should look different at a
+// glance from one that stayed quiet.
+uint16_t tierColour() {
+  switch (probeReport.tier) {
+    case PortTier::POWER: return COL_GREEN;
+    case PortTier::HOST: return COL_RED;
+    case PortTier::TRAFFIC: return COL_AMBER;
+    case PortTier::AGENT: return COL_CYAN;
+    default: return COL_GRID;
+  }
+}
+
+void renderProbe() {
+  drawHeader("PORT PROBE");
+
+  char line[80];
+  if (probeReport.openedBaud != 115200) {
+    snprintf(line, sizeof(line), "LISTENING AT %lu BAUD (DETECTED)",
+             static_cast<unsigned long>(probeReport.openedBaud));
+  } else {
+    snprintf(line, sizeof(line), "LISTENING AT 115200 BAUD");
+  }
+  drawSubtitle(line, COL_PALE);
+
+  // 1. The verdict, as a solid bar, with the honest caveat under it.
+  int y = CONTENT_Y;
+  drawVerdictBar(y, probeTierLabel(), tierColour());
+  y += 12;
+  printClipped(5, y, probeTierDetail(), 52, COL_MUTED);
+  y += 11;
+
+  // 2. Evidence. Four numbers that between them say what is happening.
+  char a[16];
+  formatBytes(a, sizeof(a), static_cast<float>(probeReport.totalBytes));
+  snprintf(line, sizeof(line), "%s IN   %lu B/s   %lu LINES", a,
+           static_cast<unsigned long>(probeReport.bytesPerSecond),
+           static_cast<unsigned long>(probeReport.totalLines));
+  printClipped(5, y, line, 52, probeReport.totalBytes > 0 ? COL_PALE : COL_GRID);
+  y += 10;
+
+  if (probeReport.hostResetSeen) {
+    snprintf(line, sizeof(line), "PORT OPENED %lums AFTER POWER-UP  BOOT %lu",
+             static_cast<unsigned long>(probeReport.resetAfterMs),
+             static_cast<unsigned long>(probeReport.bootCount));
+    printClipped(5, y, line, 52, COL_RED);
+  } else if (probeReport.burstPeriodMs > 0) {
+    snprintf(line, sizeof(line), "BURSTS EVERY %lums   %u%% PRINTABLE",
+             static_cast<unsigned long>(probeReport.burstPeriodMs),
+             probeReport.printablePercent);
+    printClipped(5, y, line, 52, COL_PALE);
+  } else {
+    snprintf(line, sizeof(line), "QUIET %lus   %u%% PRINTABLE   %u%% NULL",
+             static_cast<unsigned long>(probeReport.quietMs / 1000),
+             probeReport.printablePercent, probeReport.nullPercent);
+    printClipped(5, y, line, 52, COL_MUTED);
+  }
+  y += 13;
+
+  // 3. Ranked identification, each with a confidence bar.
+  if (probeReport.guessCount == 0) {
+    printClipped(5, y, "nothing to identify yet", 52, COL_GRID);
+    y += 12;
+  }
+  for (int i = 0; i < probeReport.guessCount; ++i) {
+    const ProbeGuess& guess = probeReport.guesses[i];
+    uint16_t hue = i == 0 ? COL_YELLOW : shade(COL_YELLOW, 3, 5);
+    printClipped(5, y, guess.name, 34, i == 0 ? COL_PALE : COL_MUTED);
+    char percent[8];
+    snprintf(percent, sizeof(percent), "%u%%", guess.confidence);
+    printClipped(SCREEN_W - 5 - static_cast<int>(strlen(percent)) * CHAR_W, y, percent, 6, hue);
+    segments(220, y + 1, 60, 6, guess.confidence / 100.0f, hue, 10);
+    y += 11;
+  }
+  y += 2;
+
+  // 4. The capture itself. Text when the stream is mostly printable, hex when
+  //    it is not -- a console is unreadable as hex and a binary protocol is
+  //    unreadable as text.
+  char rows[PROBE_TEXT_ROWS][PROBE_TEXT_COLS + 1];
+  bool hexMode = false;
+  int count = probeRenderLines(rows, hexMode);
+  lcd.drawFastHLine(4, y, SCREEN_W - 8, shade(COL_YELLOW, 1, 3));
+  y += 3;
+  if (count == 0) {
+    printClipped(7, y, "no bytes captured", 52, COL_GRID);
+  }
+  for (int r = 0; r < count && y < CONTENT_BOTTOM - 8; ++r) {
+    printClipped(7, y, rows[r], 52, hexMode ? COL_CYAN : COL_PALE);
+    y += 9;
+  }
+  drawNav();
+}
+
+// A one-line overlay for the blocking actions, so a second of autobaud
+// sampling does not look like a hung panel.
 }  // namespace
 
 // ---------------------------------------------------------------- interface
@@ -963,6 +1078,21 @@ void renderSettings() {
 void uiBegin() {
   lcd.setTextWrap(false);
   lcd.fillScreen(COL_BLACK);
+}
+
+// True once the panel has waited long enough with no host to be worth
+// offering the probe. The dashboard turns its subtitle into that offer, and
+// main.cpp turns the same strip into a touch target.
+bool uiProbeOffered() {
+  if (displayed().host.valid || hostLink.snapshots > 0) return false;
+  return millis() > PROBE_OFFER_MS;
+}
+
+void uiProbeBusy(const char* message) {
+  lcd.startWrite();
+  slab(0, SUBTITLE_Y - 2, SCREEN_W, 12, nullptr, COL_YELLOW);
+  tracked(5, SUBTITLE_Y, message, COL_BLACK, 1, 38);
+  lcd.endWrite();
 }
 
 int uiNavLabels(const char* labels[4], uint16_t colours[4]) {
@@ -1016,6 +1146,14 @@ int uiNavLabels(const char* labels[4], uint16_t colours[4]) {
       labels[1] = "WI-FI"; colours[1] = COL_AMBER;
       labels[2] = "LOOKUP"; colours[2] = COL_CYAN;
       return 4;
+    case View::PROBE:
+      labels[0] = "BACK"; colours[0] = COL_YELLOW;
+      labels[1] = "BAUD"; colours[1] = COL_CYAN;
+      // POKE writes bytes into a system we have not identified, so it is a
+      // button and never automatic.
+      labels[2] = "POKE"; colours[2] = COL_AMBER;
+      labels[3] = "SAVE"; colours[3] = COL_GREEN;
+      return 4;
     default:
       return 0;
   }
@@ -1035,6 +1173,7 @@ void uiRender() {
     case View::MENU: renderMenu(); break;
     case View::EVENTS: renderEvents(); break;
     case View::SETTINGS: renderSettings(); break;
+    case View::PROBE: renderProbe(); break;
     default: break;
   }
   lcd.endWrite();

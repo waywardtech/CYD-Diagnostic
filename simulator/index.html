@@ -36,6 +36,22 @@
   <button id="attach">Simulate a USB attach</button>
   <button id="reset">Reset to dashboard</button>
 </div>
+
+<div class="bar">
+  <label class="file" style="cursor:default">Plug the probe into
+    <select id="scenario">
+      <option value="quiet">nothing at all</option>
+      <option value="opened">a host that opened the port</option>
+      <option value="nmea">a GPS receiver</option>
+      <option value="uboot">a serial console at a boot prompt</option>
+      <option value="cisco">a Cisco switch</option>
+      <option value="modem">a cellular modem</option>
+      <option value="esp">another ESP32</option>
+      <option value="wrongbaud">something at the wrong baud rate</option>
+    </select>
+  </label>
+  <button id="goprobe">Open the PRB screen</button>
+</div>
 <p>
   This is the real firmware layout driven by the real protocol. The bundled
   capture describes an invented Raspberry Pi — a capture from a real machine
@@ -67,6 +83,7 @@ const CHAR_W = 6, CHAR_H = 8, TRACK_ADV = 8;
 const C = {
   black: '#000000', amber: '#FF7900', cyan: '#00D7FF', blue: '#4A79FF',
   magenta: '#FF1084', green: '#00D200', red: '#FF0000', pale: '#D6D7C5',
+  yellow: '#FFD200',
   muted: '#7B797B', grid: '#5A5D5A', dim: '#212421',
 };
 
@@ -120,6 +137,9 @@ const state = {
   link: { state: 'WAIT', snapshots: 0, lines: 0, bad: 0, bytes: 0, version: 0 },
   sessions: ['pi4-kitchen_418221.ndjson', 'macbook-air_2291.ndjson', 'windows-desktop_8841.ndjson'],
   i2c: null,
+  // The port probe. `scenario` picks which far end the preview pretends to be
+  // plugged into; everything else is derived by the real fingerprint engine.
+  probe: { scenario: 'quiet', baud: 115200, detectedBaud: 0, poked: false },
 };
 
 // The CYD's own hardware, as the SELF screen reports it. These are the values a
@@ -396,12 +416,12 @@ function linkColour() {
 const VIEW_ACCENT = {
   DASHBOARD: C.amber, DETAIL: C.amber, DEVICE_GROUPS: C.cyan, DEVICE_LIST: C.cyan,
   DIAGNOSTICS: C.magenta, SELF: C.blue, HISTORY: C.blue, MENU: C.green,
-  EVENTS: C.green, SETTINGS: C.cyan,
+  EVENTS: C.green, SETTINGS: C.cyan, PROBE: C.yellow,
 };
 const VIEW_CODE = {
   DASHBOARD: 'SYS', DETAIL: null, DEVICE_GROUPS: 'DEV', DEVICE_LIST: 'DEV',
   DIAGNOSTICS: 'DGN', SELF: 'CYD', HISTORY: 'LOG', MENU: 'CMD',
-  EVENTS: 'EVT', SETTINGS: 'COM',
+  EVENTS: 'EVT', SETTINGS: 'COM', PROBE: 'PRB',
 };
 function accent() { return VIEW_ACCENT[state.view] || C.pale; }
 
@@ -449,6 +469,7 @@ function navLabels() {
       state.reviewing ? ['LIVE', C.green] : null];
     case 'MENU': case 'EVENTS': return [['BACK', C.green], null, null, null];
     case 'SETTINGS': return [['BACK', C.cyan], ['WI-FI', C.amber], ['LOOKUP', C.cyan], null];
+    case 'PROBE': return [['BACK', C.yellow], ['BAUD', C.cyan], ['POKE', C.amber], ['SAVE', C.green]];
     default: return [null, null, null, null];
   }
 }
@@ -491,8 +512,16 @@ function metricText(metric) {
   return (value < 10 ? value.toFixed(1) : value.toFixed(0)) + unit;
 }
 
+// True once the panel has waited long enough with no host to be worth
+// offering the probe, mirroring uiProbeOffered() in the firmware.
+function probeOffered() { return !state.host && !state.link.snapshots; }
+
 function dashboardSubtitle() {
-  if (!state.host) return 'no host yet - start the agent';
+  if (!state.host) {
+    return state.probe && PROBE_SCENARIOS[state.probe.scenario].text
+      ? 'UNKNOWN TRAFFIC - TAP TO PROBE'
+      : 'NO DATA - TAP TO PROBE PORT';
+  }
   if (state.health.length) return state.health[0];
   return state.host.model ? `${state.host.name} - ${state.host.model}` : state.host.name;
 }
@@ -541,7 +570,8 @@ function dashboardSummary() {
 
 function drawDashboard() {
   header('SYSTEM INSPECTOR');
-  subtitle(dashboardSubtitle(), state.health.length ? C.amber : C.pale);
+  subtitle(dashboardSubtitle(),
+    state.health.length ? C.amber : probeOffered() ? C.yellow : C.pale);
   for (let i = 0; i < 6; i++) drawTile(i);
   dashboardSummary();
   drawNav();
@@ -757,10 +787,10 @@ function drawSelf() {
 }
 
 const MENU_ROWS = [
-  'RESCAN DEVICES', 'RUN DIAGNOSTIC', 'SESSION HISTORY',
+  'RESCAN DEVICES', 'RUN DIAGNOSTIC', 'PROBE THIS PORT', 'SESSION HISTORY',
   'WI-FI / RESEARCH', 'DEVICE CHANGES', 'RETURN TO LIVE',
 ];
-const MENU_CODES = ['DEV', 'DGN', 'LOG', 'COM', 'EVT', 'SYS'];
+const MENU_CODES = ['DEV', 'DGN', 'PRB', 'LOG', 'COM', 'EVT', 'SYS'];
 
 // Six solid blocks of colour: the most direct quotation of the film's consoles
 // on the whole panel, and also the most forgiving touch target it can offer.
@@ -770,10 +800,12 @@ function drawMenu() {
   MENU_ROWS.forEach((label, row) => {
     const y = CONTENT_Y + row * ROW_H;
     let enabled = true;
-    if (row === 5) enabled = state.reviewing;
+    if (row === 6) enabled = state.reviewing;
     if (row <= 1) enabled = state.link.state === 'LIVE' || state.link.state === 'STALE';
     if (enabled) {
-      slabCoded(4, y, W - 8, ROW_H - 4, label, MENU_CODES[row], C.green);
+      // The probe is most useful when nothing else works, so it keeps its own
+      // colour and is never greyed out.
+      slabCoded(4, y, W - 8, ROW_H - 4, label, MENU_CODES[row], row === 2 ? C.yellow : C.green);
     } else {
       // Disabled rows are drawn, not hidden: the operator should see that the
       // command exists and know why it is unavailable.
@@ -857,12 +889,255 @@ function drawSettings() {
   drawNav();
 }
 
+
+// ---------------------------------------------------------------------------
+// Port probe. The fingerprint table and the scoring are ported from
+// firmware/src/probe.cpp so the preview identifies a stream the same way the
+// firmware does -- these are not canned screenshots.
+// ---------------------------------------------------------------------------
+const PROBE_TEXT_ROWS = 7, PROBE_TEXT_COLS = 50, PROBE_CAPTURE_BYTES = 512;
+
+const FINGERPRINTS = [
+  ['NMEA GNSS RECEIVER', 55, 15, ['$GPGGA', '$GNRMC', '$GPRMC', '$GNGGA', '$GPGSV']],
+  ['U-BLOX BINARY (UBX)', 60, 20, ['\xb5\x62']],
+  ['CELLULAR MODEM (AT)', 45, 15, ['AT+', '\r\nOK\r\n', '+CME ERROR', 'NO CARRIER', 'RING']],
+  ['U-BOOT BOOTLOADER', 55, 20, ['U-Boot', 'Hit any key to stop', 'autoboot', '=> ']],
+  ['LINUX KERNEL CONSOLE', 50, 20, ['Booting Linux', '[    0.000000]', 'Kernel command line', 'systemd[1]']],
+  ['UNIX LOGIN PROMPT', 45, 18, ['login:', 'Password:', 'Last login', '$ ']],
+  ['CISCO IOS', 55, 20, ['Press RETURN to get started', '%SYS-5-CONFIG_I', 'Router>', 'Switch#']],
+  ['MIKROTIK ROUTEROS', 60, 20, ['MikroTik', 'RouterOS']],
+  ['ESP32 / ESP8266 ROM', 50, 18, ['ets Jul 29 2019', 'ets Jun  8 2016', 'rst:0x', 'boot:0x', 'waiting for download']],
+  ['RASPBERRY PI FIRMWARE', 50, 20, ['Raspberry Pi', 'bootcode.bin', 'start4.elf']],
+  ['PPP FRAMING', 55, 20, ['\x7e\xff\x7d']],
+  ['JSON DEVICE', 35, 15, ['{"', '":']],
+  ['NETWORK SYSLOG', 40, 18, ['kernel:', 'daemon.info', '<30>']],
+];
+
+// Sample streams. Each is what the far end would actually put on the wire.
+const PROBE_SCENARIOS = {
+  quiet: { label: 'Nothing', hostReset: false, text: '' },
+  opened: { label: 'Port opened, silent', hostReset: true, text: '' },
+  nmea: {
+    label: 'GPS receiver', hostReset: false, burst: 1000,
+    text: '$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47\n' +
+          '$GPGSA,A,3,04,05,,09,12,,,24,,,,,2.5,1.3,2.1*39\n' +
+          '$GPGSV,2,1,08,01,40,083,46,02,17,308,41,12,07,344,39,14,22,228,45*75\n' +
+          '$GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,230394,003.1,W*6A\n',
+  },
+  uboot: {
+    label: 'Serial console', hostReset: true,
+    text: 'U-Boot 2023.01 (Mar 14 2023 - 11:02:41 +0000)\n\n' +
+          'DRAM:  1 GiB\nMMC:   mmc@72000: 0\nLoading Environment from MMC... OK\n' +
+          'Hit any key to stop autoboot:  2\n=> \n',
+  },
+  cisco: {
+    label: 'Cisco switch', hostReset: true,
+    text: '\n%SYS-5-CONFIG_I: Configured from console by console\n' +
+          'Press RETURN to get started.\n\nSwitch#\n',
+  },
+  modem: {
+    label: 'Cellular modem', hostReset: true, burst: 2000,
+    text: 'AT+CSQ\r\n+CSQ: 21,99\r\n\r\nOK\r\nAT+CREG?\r\n+CREG: 0,1\r\n\r\nOK\r\n',
+  },
+  esp: {
+    label: 'Another ESP32', hostReset: true,
+    text: 'ets Jul 29 2019 12:21:46\n\nrst:0x1 (POWERON_RESET),boot:0x13 (SPI_FAST_FLASH_BOOT)\n' +
+          'configsip: 0, SPIWP:0xee\nmode:DIO, clock div:2\nentry 0x400805e4\n',
+  },
+  wrongbaud: { label: 'Wrong baud rate', hostReset: true, garbage: true },
+};
+
+function probeBuffer() {
+  const scenario = PROBE_SCENARIOS[state.probe.scenario];
+  if (scenario.garbage) {
+    // What a stream looks like when the divisor is wrong: framing noise, lots
+    // of 0x00 and 0xFF, nothing printable.
+    const out = [];
+    let seed = 7;
+    for (let i = 0; i < 180; i++) {
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      out.push([0x00, 0xff, 0xfe, 0xf8, 0x80, 0xc0][seed % 6]);
+    }
+    return out;
+  }
+  const bytes = [];
+  for (const ch of scenario.text) bytes.push(ch.charCodeAt(0) & 0xff);
+  return bytes.slice(-PROBE_CAPTURE_BYTES);
+}
+
+function bytesContain(bytes, needle) {
+  for (let i = 0; i + needle.length <= bytes.length; i++) {
+    let ok = true;
+    for (let j = 0; j < needle.length; j++) {
+      if (bytes[i + j] !== (needle.charCodeAt(j) & 0xff)) { ok = false; break; }
+    }
+    if (ok) return true;
+  }
+  return false;
+}
+
+function nmeaChecksumOk(bytes) {
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] !== 0x24) continue;          // '$'
+    let sum = 0, j = i + 1;
+    while (j < bytes.length && bytes[j] !== 0x2a && bytes[j] !== 0x0a && j - i < 90) {
+      sum ^= bytes[j]; j++;
+    }
+    if (j + 2 >= bytes.length || bytes[j] !== 0x2a) continue;
+    const hex = String.fromCharCode(bytes[j + 1], bytes[j + 2]);
+    if (parseInt(hex, 16) === sum) return true;
+  }
+  return false;
+}
+
+function analyseProbe() {
+  const scenario = PROBE_SCENARIOS[state.probe.scenario];
+  const bytes = probeBuffer();
+  const report = {
+    bytes, totalBytes: bytes.length, hostReset: scenario.hostReset,
+    burstPeriodMs: scenario.burst || 0, guesses: [],
+    resetAfterMs: scenario.hostReset ? 1240 : 0, bootCount: scenario.hostReset ? 2 : 1,
+    openedBaud: state.probe.baud, detectedBaud: state.probe.detectedBaud,
+  };
+  report.totalLines = bytes.filter(b => b === 0x0a).length;
+  report.bytesPerSecond = bytes.length ? Math.round(bytes.length / 4) : 0;
+
+  let printable = 0, nulls = 0;
+  for (const b of bytes) {
+    if ((b >= 0x20 && b < 0x7f) || b === 0x0a || b === 0x0d || b === 0x09) printable++;
+    if (b === 0x00 || b === 0xff) nulls++;
+  }
+  report.printablePercent = bytes.length ? Math.round(printable * 100 / bytes.length) : 0;
+  report.nullPercent = bytes.length ? Math.round(nulls * 100 / bytes.length) : 0;
+  report.baudSuspect = bytes.length > 32 && report.printablePercent < 40 && report.nullPercent > 25;
+
+  report.tier = bytes.length > 0 ? 'TRAFFIC' : (scenario.hostReset ? 'HOST' : 'POWER');
+
+  if (bytes.length >= 8) {
+    for (const [name, base, perHit, needles] of FINGERPRINTS) {
+      let hits = 0;
+      for (const needle of needles) if (bytesContain(bytes, needle)) hits++;
+      if (!hits) continue;
+      let score = base + perHit * (hits - 1);
+      if (name === 'NMEA GNSS RECEIVER' && nmeaChecksumOk(bytes)) score += 30;
+      report.guesses.push({ name, confidence: Math.min(100, score) });
+    }
+    if (report.baudSuspect) report.guesses.push({ name: 'WRONG BAUD RATE', confidence: 70 });
+    if (!report.guesses.length) {
+      report.guesses.push(report.printablePercent >= 85
+        ? { name: 'PLAIN TEXT / DEBUG LOG', confidence: 45 }
+        : report.printablePercent < 40
+          ? { name: 'UNKNOWN BINARY PROTOCOL', confidence: 40 }
+          : { name: 'UNIDENTIFIED', confidence: 25 });
+    }
+    report.guesses.sort((a, b) => b.confidence - a.confidence);
+    report.guesses = report.guesses.slice(0, 3);
+  }
+  return report;
+}
+
+const TIER_LABEL = {
+  POWER: 'NO DATA OBSERVED', HOST: 'HOST PRESENT',
+  TRAFFIC: 'TRAFFIC - NOT THE AGENT', AGENT: 'AGENT LINK',
+};
+const TIER_DETAIL = {
+  POWER: 'consistent with power only - not proof of it',
+  HOST: 'the port was opened: a charger cannot do that',
+  TRAFFIC: 'something is transmitting on this cable',
+  AGENT: 'the inspector agent is running on the host',
+};
+const TIER_COLOUR = { POWER: C.green, HOST: C.red, TRAFFIC: C.amber, AGENT: C.cyan };
+
+function probeRenderLines(report) {
+  const bytes = report.bytes;
+  if (!bytes.length) return { rows: [], hex: false };
+  const hex = report.printablePercent < 60;
+  const rows = [];
+  if (hex) {
+    const perRow = 8;
+    let start = Math.max(0, bytes.length - PROBE_TEXT_ROWS * perRow);
+    for (let r = 0; r < PROBE_TEXT_ROWS && start + r * perRow < bytes.length; r++) {
+      const offset = start + r * perRow;
+      let line = offset.toString(16).toUpperCase().padStart(4, '0') + ' ';
+      for (let b = 0; b < perRow; b++) {
+        line += offset + b < bytes.length
+          ? bytes[offset + b].toString(16).toUpperCase().padStart(2, '0') + ' ' : '   ';
+      }
+      line += ' ';
+      for (let b = 0; b < perRow && offset + b < bytes.length; b++) {
+        const c = bytes[offset + b];
+        line += (c >= 0x20 && c < 0x7f) ? String.fromCharCode(c) : '.';
+      }
+      rows.push(line.slice(0, PROBE_TEXT_COLS));
+    }
+    return { rows, hex };
+  }
+  const text = bytes.map(b => b === 0x0a ? '\n' : b === 0x0d ? ''
+    : (b >= 0x20 && b < 0x7f) ? String.fromCharCode(b) : '.').join('');
+  const all = text.split('\n');
+  for (const line of all.slice(-PROBE_TEXT_ROWS)) rows.push(line.slice(0, PROBE_TEXT_COLS));
+  return { rows, hex };
+}
+
+function drawProbe() {
+  header('PORT PROBE');
+  const report = analyseProbe();
+  subtitle(report.openedBaud === 115200
+    ? 'LISTENING AT 115200 BAUD'
+    : `LISTENING AT ${report.openedBaud} BAUD (DETECTED)`);
+
+  let y = CONTENT_Y;
+  verdictBar(y, TIER_LABEL[report.tier], TIER_COLOUR[report.tier]);
+  y += 12;
+  clipped(TIER_DETAIL[report.tier], 5, y, 52 * CHAR_W, C.muted);
+  y += 11;
+
+  clipped(`${humanBytes(report.totalBytes)} IN   ${report.bytesPerSecond} B/s   ${report.totalLines} LINES`,
+    5, y, 52 * CHAR_W, report.totalBytes > 0 ? C.pale : C.grid);
+  y += 10;
+
+  if (report.hostReset) {
+    clipped(`PORT OPENED ${report.resetAfterMs}ms AFTER POWER-UP  BOOT ${report.bootCount}`,
+      5, y, 52 * CHAR_W, C.red);
+  } else if (report.burstPeriodMs) {
+    clipped(`BURSTS EVERY ${report.burstPeriodMs}ms   ${report.printablePercent}% PRINTABLE`,
+      5, y, 52 * CHAR_W, C.pale);
+  } else {
+    clipped(`QUIET 0s   ${report.printablePercent}% PRINTABLE   ${report.nullPercent}% NULL`,
+      5, y, 52 * CHAR_W, C.muted);
+  }
+  y += 13;
+
+  if (!report.guesses.length) { clipped('nothing to identify yet', 5, y, 52 * CHAR_W, C.grid); y += 12; }
+  report.guesses.forEach((guess, i) => {
+    const hue = i === 0 ? C.yellow : shade(C.yellow, 3, 5);
+    clipped(guess.name, 5, y, 34 * CHAR_W, i === 0 ? C.pale : C.muted);
+    const pct = `${guess.confidence}%`;
+    clipped(pct, W - 5 - pct.length * CHAR_W, y, 6 * CHAR_W, hue);
+    segments(220, y + 1, 60, 6, guess.confidence / 100, hue, 10);
+    y += 11;
+  });
+  y += 2;
+
+  const view = probeRenderLines(report);
+  hline(4, y, W - 8, shade(C.yellow, 1, 3));
+  y += 3;
+  if (!view.rows.length) clipped('no bytes captured', 7, y, 52 * CHAR_W, C.grid);
+  for (const line of view.rows) {
+    if (y >= CONTENT_BOTTOM - 8) break;
+    clipped(line, 7, y, 52 * CHAR_W, view.hex ? C.cyan : C.pale);
+    y += 9;
+  }
+  drawNav();
+}
+
 function draw() {
   rect(0, 0, W, H, C.black);
   ({
     DASHBOARD: drawDashboard, DETAIL: drawDetail, DEVICE_GROUPS: drawDeviceGroups,
     DEVICE_LIST: drawDeviceList, DIAGNOSTICS: drawDiagnostics, SELF: drawSelf,
     HISTORY: drawHistory, MENU: drawMenu, EVENTS: drawEvents, SETTINGS: drawSettings,
+    PROBE: drawProbe,
   }[state.view] || drawDashboard)();
 }
 
@@ -925,6 +1200,7 @@ function onTouch(x, y) {
   const nav = navHit(x, y);
   switch (state.view) {
     case 'DASHBOARD': {
+      if (probeOffered() && y >= SUBTITLE_Y - 4 && y < CONTENT_Y) { goTo('PROBE'); return; }
       const tile = tileHit(x, y);
       if (tile >= 0) { state.metric = TILE_METRIC[tile]; goTo('DETAIL'); return; }
       if (nav === 0) goTo('DEVICE_GROUPS');
@@ -984,10 +1260,33 @@ function onTouch(x, y) {
       const row = rowHit(y, ROW_H, MENU_ROWS.length);
       if (row === 0) goTo('DEVICE_GROUPS');
       else if (row === 1) goTo('DIAGNOSTICS');
-      else if (row === 2) goTo('HISTORY');
-      else if (row === 3) goTo('SETTINGS');
-      else if (row === 4) goTo('EVENTS');
-      else if (row === 5 && state.reviewing) { state.reviewing = false; goTo('DASHBOARD'); }
+      else if (row === 2) goTo('PROBE');
+      else if (row === 3) goTo('HISTORY');
+      else if (row === 4) goTo('SETTINGS');
+      else if (row === 5) goTo('EVENTS');
+      else if (row === 6 && state.reviewing) { state.reviewing = false; goTo('DASHBOARD'); }
+      return;
+    }
+    case 'PROBE': {
+      if (nav === 0) {
+        // Leaving the probe restores the agent's baud rate, as the firmware does.
+        state.probe.baud = 115200;
+        goTo('DASHBOARD');
+      } else if (nav === 1) {
+        // The autobaud pass: in the firmware the UART measures the narrowest
+        // pulse on RXD. Here the scenario simply knows its own rate.
+        const scenario = PROBE_SCENARIOS[state.probe.scenario];
+        state.probe.detectedBaud = scenario.garbage ? 9600 : 115200;
+        state.probe.baud = state.probe.detectedBaud;
+        if (scenario.garbage) state.probe.scenario = 'uboot';  // the stream resolves
+        draw();
+      } else if (nav === 2) {
+        state.probe.poked = true;
+        if (state.probe.scenario === 'opened') state.probe.scenario = 'uboot';
+        draw();
+      } else if (nav === 3) {
+        draw();
+      }
       return;
     }
     case 'EVENTS':
@@ -1063,6 +1362,22 @@ liveButton.addEventListener('click', () => {
   motion = !motion;
   liveButton.setAttribute('aria-pressed', String(motion));
   liveButton.textContent = `Simulated motion: ${motion ? 'on' : 'off'}`;
+});
+
+// The probe scenario picker. Changing it changes the bytes the fingerprint
+// engine sees; nothing about the verdict is hard-coded per scenario.
+document.getElementById('scenario').addEventListener('change', event => {
+  state.probe.scenario = event.target.value;
+  state.probe.baud = 115200;
+  state.probe.detectedBaud = 0;
+  state.probe.poked = false;
+  draw();
+});
+
+document.getElementById('goprobe').addEventListener('click', () => {
+  state.view = 'PROBE';
+  state.scroll = 0;
+  draw();
 });
 
 document.getElementById('reset').addEventListener('click', () => {

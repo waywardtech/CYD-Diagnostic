@@ -21,6 +21,7 @@ enum class View : uint8_t {
   MENU,
   EVENTS,
   SETTINGS,
+  PROBE,
 };
 
 enum class Metric : uint8_t {

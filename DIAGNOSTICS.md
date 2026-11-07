@@ -155,7 +155,37 @@ suggests what to try first.
 
 ---
 
+## Part 4 — What the probe can tell without a host
+
+The **PRB** screen answers a different question: not "how is this machine
+doing" but "what is this cable connected to". It needs no agent and no
+cooperation from the far end.
+
+| Finding | Evidence |
+| --- | --- |
+| `NO DATA OBSERVED` | No reset, no bytes. Consistent with power only, and explicitly not proof of it. |
+| `HOST PRESENT` | The serial port was opened, which asserts DTR/RTS and resets this board. Detected through RTC no-init memory, because on the ESP32 an EN-pin reset reports itself as a power-on. |
+| `TRAFFIC - NOT THE AGENT` | Bytes are arriving that are not our protocol. |
+
+It detects the baud rate using the UART's hardware autobaud block, scores the
+captured window against thirteen device fingerprints, and reports the top
+three with confidence. Traffic *shape* — burst periodicity, printable ratio,
+null density — is reported alongside, and is often the more useful half.
+
+The full list of fingerprints and the two buttons that are not passive are
+documented in the README under "The port probe".
+
+**Boundary:** the ESP32 sees the UART, never the USB bus. USB enumeration,
+HID reports and mass-storage traffic are invisible to it, so the probe cannot
+detect a USB-level attack.
+
+---
+
 ## Privacy boundary
+
+The port probe is entirely local: it listens to the serial line and writes to
+the microSD card. It transmits nothing except when you press POKE, which
+sends exactly two things -- a carriage return and the three bytes `AT`.
 
 The agent collects operational measurements, hardware and OS identity, and
 device descriptors. It does not read document contents, browser history,

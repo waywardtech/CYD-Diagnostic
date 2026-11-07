@@ -98,6 +98,8 @@ constexpr uint32_t LINK_LOST_MS = 12000;     // no snapshot => link lost
 constexpr uint32_t HELLO_RETRY_MS = 5000;    // ask the host to re-announce
 constexpr uint32_t LOG_FLUSH_MS = 5000;
 constexpr uint32_t REDRAW_MIN_MS = 250;      // ceiling on dashboard repaints
+constexpr uint32_t PROBE_OFFER_MS = 15000;   // silence before the dashboard
+                                             // suggests the port probe
 
 // ---------------------------------------------------------------------------
 // Palette: flat, saturated, and deliberately small.
@@ -117,6 +119,7 @@ constexpr uint16_t COL_BLUE = 0x4BDF;     // #4A79FF cool panels; 5.5:1 on black
 constexpr uint16_t COL_MAGENTA = 0xF890;  // #FF1084 the diagnostic screen
 constexpr uint16_t COL_GREEN = 0x0680;    // #00D200 nominal
 constexpr uint16_t COL_RED = 0xF800;      // #FF0000 failed
+constexpr uint16_t COL_YELLOW = 0xFE80;   // #FFD200 the port probe; 14.5:1
 constexpr uint16_t COL_PALE = 0xD6B8;     // #D6D7C5 bone white, primary text
 constexpr uint16_t COL_MUTED = 0x7BCF;    // #7B797B secondary text
 constexpr uint16_t COL_GRID = 0x5AEB;     // #5A5D5A present but inactive; skipped

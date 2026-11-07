@@ -38,6 +38,14 @@ int uiFirstVisibleRow();
 void uiScroll(int delta, int itemCount, int rowHeight);
 void uiResetScroll();
 
+// Port probe ---------------------------------------------------------------
+// True once the panel has waited long enough with no host for the probe to be
+// worth offering; the dashboard subtitle becomes that offer and a touch
+// target. uiProbeBusy() paints a one-line overlay during the blocking
+// actions, so a second of autobaud sampling does not look like a hang.
+bool uiProbeOffered();
+void uiProbeBusy(const char* message);
+
 // Diagnostics list filter: show only warn/fail rows.
 void uiToggleProblemFilter();
 bool uiProblemFilter();

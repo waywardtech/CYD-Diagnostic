@@ -71,6 +71,7 @@ SELF screen were unreadable; it was lightened to 5.5:1.
 | `COL_MAGENTA` | `0xF890` | `#FF1084` | 5.7 : 1 |
 | `COL_GREEN` | `0x0680` | `#00D200` | 10.2 : 1 |
 | `COL_RED` | `0xF800` | `#FF0000` | 5.3 : 1 |
+| `COL_YELLOW` | `0xFE80` | `#FFD200` | 14.5 : 1 |
 | `COL_PALE` | `0xD6B8` | `#D6D7C5` | 14.4 : 1 |
 
 The sRGB column is what the panel actually emits after 5/6/5 quantisation, not
@@ -79,9 +80,14 @@ preview cannot flatter the hardware.
 
 **5. Every screen owns a hue and a three-letter code.** The header bar is that
 hue; the code sits in its own cell at the left, separated by a vertical rule.
-`SYS`, `DEV`, `DGN`, `CYD`, `LOG`, `CMD`, `EVT`, `COM` — and on the detail
-screen, the metric's own mnemonic, because the code in the corner of an
+`SYS`, `DEV`, `DGN`, `CYD`, `LOG`, `CMD`, `EVT`, `COM`, `PRB` — and on the
+detail screen, the metric's own mnemonic, because the code in the corner of an
 instrument should say which instrument it is.
+
+The port probe is the one screen whose verdict bar does *not* take the screen
+hue: it takes the strength of the finding, so a port that turns out to be a
+host looks different at a glance from one that stayed quiet. Yellow is the
+screen; green, amber and red are the answer.
 
 **6. A tile's colour is its status, not its identity.** The six dashboard
 tiles take their hue from `meterColour()`: green nominal, orange caution, red

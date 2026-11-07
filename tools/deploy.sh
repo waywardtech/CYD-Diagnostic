@@ -172,12 +172,27 @@ The agent itself is already installed; re-running this is cheap and idempotent.
 EOF
     exit 1
   fi
+  # Debian ships esptool as +dfsg with the prebuilt flasher stubs removed, so
+  # run_stub() dies on a missing stub_flasher_32.json. The ROM loader can do
+  # the whole job without them; it is slower and it wants a calmer baud.
+  # Test for the one stub this chip needs, not for any stub at all: Debian
+  # keeps the RISC-V stubs and drops stub_flasher_32.json, so the directory
+  # looks healthy right up to the moment esptool opens that exact file.
+  STUB=$(run "P=\$(python3 -c 'import esptool, os; print(os.path.dirname(esptool.__file__))' 2>/dev/null); \
+              if [ -n \"\$P\" ] && [ ! -f \"\$P/targets/stub_flasher/stub_flasher_32.json\" ]; then echo no; else echo yes; fi")
+  NOSTUB=""
+  BAUD=460800
+  if [ "$STUB" = "no" ]; then
+    echo "flasher stubs absent (Debian +dfsg build) -- falling back to the ROM loader"
+    NOSTUB="--no-stub"
+    BAUD=115200
+  fi
   run "cd '$REMOTE_DIR' && \
        PORT='${PORT}'; \
        if [ -z \"\$PORT\" ]; then PORT=\$(ls /dev/ttyUSB* /dev/ttyACM* 2>/dev/null | head -1); fi; \
        if [ -z \"\$PORT\" ]; then echo 'no serial port found' >&2; exit 1; fi; \
        echo \"using \$PORT\"; \
-       '$ESPTOOL' --chip esp32 --port \"\$PORT\" --baud 460800 \
+       '$ESPTOOL' --chip esp32 --port \"\$PORT\" --baud $BAUD $NOSTUB \
          write_flash -z --flash_mode dio --flash_freq 40m --flash_size 4MB 0x0 firmware.bin"
 fi
 

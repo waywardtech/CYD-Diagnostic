@@ -22,6 +22,23 @@ modelled on the Discovery's instrument displays in *2001: A Space Odyssey*.
 █▌  DEV  ▐█▌  DGN  ▐█▌  CYD  ▐█▌  CMD  ▐█
 ```
 
+And when there is no agent on the other end, it stops waiting and starts
+asking what the cable is plugged into:
+
+```
+█ PRB │ P O R T   P R O B E ████████████████████████ ▐LIVE▌
+  LISTENING AT 115200 BAUD
+█ TRAFFIC - NOT THE AGENT ███████████████████████████████
+  something is transmitting on this cable
+  252B IN   63 B/s   4 LINES
+  BURSTS EVERY 1000ms   100% PRINTABLE
+  NMEA GNSS RECEIVER                     ██████████  100%
+  ─────────────────────────────────────────────────────
+  $GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M
+  $GPRMC,123519,A,4807.038,N,01131.000,E,022.4,084.4,23
+█▌ BACK ▐█▌ BAUD ▐█▌ POKE ▐█▌ SAVE ▐█
+```
+
 A tile is not outlined in its status colour — it *is* its status colour, with
 the mnemonic knocked out in black, so a panel going solid red reads across a
 room. [`DESIGN.md`](DESIGN.md) is the full contract: the five drawing
@@ -49,6 +66,12 @@ state (failed services, pending reboot, clock sync, log volume, device problem
 codes). Each one reports pass, warn, fail, info or **skip with a reason** — a
 check that could not run never pretends to have passed.
 
+**It identifies what it is plugged into, even with no agent.** The port probe
+listens to whatever is on the wire, detects the baud rate in hardware,
+fingerprints the stream and tells you what it thinks is on the other end —
+a GPS, a bootloader, a Cisco switch, another ESP32, or nothing at all. See
+[the port probe](#the-port-probe-prb).
+
 **It identifies itself.** The CYD screen reports the ESP32's silicon
 revision, flash and PSRAM, heap and largest free block, reset reason, microSD
 card, link statistics, and scans its own I2C header for attached sensors.
@@ -71,13 +94,172 @@ cd host-agent && python system_inspector_agent.py --export my-host.ndjson
 Serve the folder (`python -m http.server 8777 --directory simulator`) and open
 it, then click the panel exactly as you would touch it.
 
+The probe has its own picker — "Plug the probe into…" — with eight far ends to
+choose from. That is not a set of canned screenshots: the fingerprint table
+and the scoring are ported from `firmware/src/probe.cpp`, so the simulator
+identifies a stream using the same rules the firmware does. Pick "a GPS
+receiver" and watch it validate the NMEA checksum before committing to 100%.
+
+
+## The port probe (PRB)
+
+Everything above assumes a cooperating host running the agent. This is the
+other case: the cable goes *somewhere*, and either nothing answers or
+something answers in a language the inspector does not speak.
+
+Tap **CMD → PROBE THIS PORT**, or just wait — after fifteen seconds of silence
+the dashboard subtitle turns yellow and becomes a button:
+
+```
+  NO DATA - TAP TO PROBE PORT          (nothing has arrived)
+  UNKNOWN TRAFFIC - TAP TO PROBE       (bytes, but not our protocol)
+```
+
+### Scenario one: the hotel "charging" port
+
+You are in a hotel, or an airport, or a conference hall. The socket says it is
+power only. You plug the CYD in and look at the verdict bar.
+
+| Verdict | What it means |
+| --- | --- |
+| 🟩 `NO DATA OBSERVED` | Nothing reached the UART. *Consistent with* power only. |
+| 🟥 `HOST PRESENT` | **The port was opened.** A charger cannot do that. |
+| 🟧 `TRAFFIC - NOT THE AGENT` | Something is actively transmitting at you. |
+
+`HOST PRESENT` is the interesting one, and it is worth understanding how it is
+known, because it is not a guess.
+
+The CH340's handshake lines are wired to this board's auto-reset circuit —
+that is why esptool can flash a CYD with no button press. When a computer
+*opens* the serial port, its driver asserts those lines and the ESP32 resets.
+A charger has no USB host stack and will never do it.
+
+Measured on a real ESP32-2432S028R rather than taken on trust, because the
+detail matters: **RTS drives EN** and resets the chip, while **DTR drives
+IO0** (boot mode) and pulsing it alone does nothing. And the trigger is an
+*edge*, not a level — a host that opens the port while RTS is already
+asserted from a previous session produces no edge and no reset. Which is the
+other reason the quiet verdict says "consistent with" and not "is".
+
+Detecting that reset is the subtle part. On the ESP32 an EN-pin reset reports
+itself as `ESP_RST_POWERON`; the SDK header literally says `ESP_RST_EXT` is
+"not applicable for ESP32". So the reset *reason* cannot tell you anything.
+What can is **RTC no-init memory**, which survives a reset but not a loss of
+power. Boot and find the magic word still in place → power never dropped →
+that was the EN pin → *a host opened my port.* The panel shows it with a
+timestamp:
+
+```
+  PORT OPENED 1240ms AFTER POWER-UP   BOOT 2
+```
+
+> **The honest limit, and please read it.** The ESP32 sits behind the CH340
+> and can see only the UART side of it. USB enumeration, descriptors, HID
+> reports and mass-storage traffic all happen beyond the bridge and are
+> **invisible** here. A malicious charger attacking over USB — the actual
+> juice-jacking threat — would never touch this UART.
+>
+> The test is therefore asymmetric, and the firmware says so in those words:
+> **it can prove a port is a host. It cannot prove a port is a charger.**
+>
+> A green `NO DATA OBSERVED` means nothing reached the serial line. It does
+> not mean the port is safe. For a real answer you want silicon with native
+> USB-OTG that can observe enumeration attempts; this board does not have it.
+
+### Scenario two: the cable maze
+
+Something is plugged into a port and it is not working. Before you can unplug
+the right cable you have to know which one it is — and a serial stream almost
+always says what it belongs to, if you look at it.
+
+Plug in the CYD, open PRB, and read the ranked identification:
+
+```
+  LINUX KERNEL CONSOLE                   ████████░░   80%
+  UNIX LOGIN PROMPT                      ████░░░░░░   45%
+```
+
+Three buttons do the rest:
+
+| Button | Does | Safe? |
+| --- | --- | --- |
+| **BAUD** | Hardware autobaud: measures the narrowest pulse on RXD, snaps it to the nearest standard rate, reopens the port there | Passive — reads only |
+| **POKE** | Sends `\r`, then `AT` | **Writes bytes.** Opt-in, never automatic |
+| **SAVE** | Dumps the verdict, statistics and a hex capture to `/probes/` on the microSD | Local only |
+
+**BAUD** is the one that feels like magic. The ESP32's UART has a hardware
+autobaud block — `UART_AUTOBAUD_EN`, with `UART_LOWPULSE_REG` and
+`UART_HIGHPULSE_REG` counting the narrowest pulses in APB clocks — and it runs
+*independently of the divisor the UART is currently using*. So the port does
+not have to be closed, torn down, or guessed at. Press the button, wait about
+a second, and a stream that was unreadable garbage at 115200 resolves into a
+U-Boot prompt at 9600.
+
+It only reports a rate when the measurement lands within 12% of a standard
+baud. A measurement 40% away from every standard rate is noise, and calling
+that "9600" would be a lie.
+
+**POKE** is deliberately a button and not a behaviour. A bare carriage return
+wakes a login or bootloader prompt and `AT` wakes a modem, which is exactly
+what you want in a lab — and exactly what you should not do automatically to a
+system you have not identified yet.
+
+### What it can identify
+
+Thirteen fingerprints, each scored on how many of its markers appear in the
+captured window, with the top three shown:
+
+| It says | When it sees |
+| --- | --- |
+| `NMEA GNSS RECEIVER` | `$GPGGA`, `$GNRMC`, `$GPGSV` … **plus a valid XOR checksum**, which is what separates a real receiver from a log file that mentions one |
+| `U-BLOX BINARY (UBX)` | The `µb` sync word |
+| `CELLULAR MODEM (AT)` | `AT+`, `OK`, `+CME ERROR`, `RING`, `NO CARRIER` |
+| `U-BOOT BOOTLOADER` | `U-Boot`, `Hit any key to stop`, `=> ` |
+| `LINUX KERNEL CONSOLE` | `Booting Linux`, `[    0.000000]`, `systemd[1]` |
+| `UNIX LOGIN PROMPT` | `login:`, `Password:`, `Last login` |
+| `CISCO IOS` | `Press RETURN to get started`, `%SYS-5-CONFIG_I`, `Switch#` |
+| `MIKROTIK ROUTEROS` | `MikroTik`, `RouterOS` |
+| `ESP32 / ESP8266 ROM` | `ets Jul 29 2019`, `rst:0x`, `boot:0x` |
+| `RASPBERRY PI FIRMWARE` | `bootcode.bin`, `start4.elf` |
+| `PPP FRAMING` | `7E FF 7D` |
+| `JSON DEVICE` | `{"` and `":` — possibly our own agent at a version we do not know |
+| `NETWORK SYSLOG` | `kernel:`, `daemon.info`, `<30>` |
+
+When nothing matches it says so honestly rather than inventing a device:
+`PLAIN TEXT / DEBUG LOG`, `UNKNOWN BINARY PROTOCOL`, or `UNIDENTIFIED`. And
+when the stream is mostly nulls and high bytes — the classic signature of
+listening at the wrong rate rather than of a binary protocol — it says
+`WRONG BAUD RATE` and you press **BAUD**.
+
+### The shape of the traffic, not just its content
+
+Often more diagnostic than any string match:
+
+- **`BURSTS EVERY 1000ms`** — a GPS, almost certainly. Reported only when the
+  gaps between bursts agree within 25%, so a bursty console does not get
+  labelled periodic.
+- **`QUIET 47s`** — present but idle. A console waiting for you to type.
+- **`100% PRINTABLE`** — a text protocol. **`12% PRINTABLE, 60% NULL`** — a
+  binary one, or the wrong baud rate.
+
+The capture window switches itself between a **text view** and a **hex +
+ASCII view** at 60% printable, because a console is unreadable as hex and a
+binary protocol is unreadable as text.
+
+### Leaving the probe
+
+An autobaud pass can leave the port at 9600. The agent link only speaks at
+115200, so **BACK** restores it. You never have to remember that.
+
 ## Important boundary
 
 A standard CYD has a **USB device** port (CH340 or CP210x serial), not a USB
 host controller. It can take power from any USB source, but it can only
-inspect a machine that is running the agent. That is a feature, not a
-workaround: the agent reads real OS-level sensors without the CYD pretending
-to be a keyboard or exploiting anything.
+*inspect* a machine that is running the agent — everything else it learns, it
+learns by listening to the serial line (see [the port probe](#the-port-probe-prb)).
+That is a feature, not a workaround: the agent reads real OS-level sensors
+without the CYD pretending to be a keyboard or exploiting anything, and the
+probe never pretends to be anything at all.
 
 ## Hardware
 
@@ -227,3 +409,10 @@ the CYD's own NVS and never leave it.
   the scan proves something answered and suggests what to try first.
 - The research lookup summarises public documentation. It is not, and does not
   claim to be, a vulnerability audit.
+- The port probe sees the UART, never the USB bus. It can prove a port is a
+  host; it cannot prove a port is only a charger, and it cannot see a
+  USB-level attack at all. A `NO DATA OBSERVED` verdict is not a clean bill of
+  health.
+- Fingerprints are evidence, not identification. `CISCO IOS` at 75% means the
+  stream contains strings a Cisco switch emits — which a terminal server
+  relaying one also does.
