@@ -133,7 +133,7 @@ exactly two directives from it.
 
 ## Part 3 — What the CYD checks about itself
 
-The **SELF** screen is the same idea pointed at the display. No host required.
+The **CYD** screen is the same idea pointed at the display. No host required.
 
 - ESP32 model, silicon revision, core count and clock
 - Flash and PSRAM size; sketch space used and free

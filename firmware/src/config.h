@@ -44,15 +44,33 @@ constexpr int PIN_I2C_SCL = 27;
 constexpr uint32_t I2C_FREQUENCY = 100000;
 
 // ---------------------------------------------------------------------------
-// Screen geometry and layout
+// Screen geometry.
+//
+// The layout follows the instrument panels of the Discovery in 2001: a solid
+// bar of colour across the top with its labels punched out in black, a field
+// of pure black beneath it, and a row of flat colour blocks along the bottom.
+// Every band is a fixed pixel row so the renderer and the touch router cannot
+// drift apart -- both read these numbers.
 // ---------------------------------------------------------------------------
 constexpr int SCREEN_W = 320;
 constexpr int SCREEN_H = 240;
 
-constexpr int HEADER_H = 32;
-constexpr int NAV_Y = 219;
-constexpr int NAV_H = 18;
-constexpr int ROW_H = 24;
+constexpr int HEADER_H = 20;      // the solid header bar
+constexpr int SUBTITLE_Y = 24;    // one line of prose under the bar
+constexpr int CONTENT_Y = 36;     // top of the data field
+constexpr int CONTENT_BOTTOM = 210;
+constexpr int NAV_Y = 214;        // flat colour blocks, edge to edge
+constexpr int NAV_H = 24;
+
+constexpr int ROW_H = 22;         // group and menu rows
+constexpr int DEVICE_ROW_H = 26;  // two lines: name over detail
+constexpr int CHECK_ROW_H = 26;
+
+// Tracking. A 6x8 bitmap font cannot be Eurostile Bold Extended, and the one
+// lever that still reads as it is letter spacing: every label is drawn glyph
+// by glyph with a wider advance than the font's own. This single number does
+// most of the work of the whole visual language.
+constexpr int TRACK_ADV = 8;      // 6 px glyph + 2 px of air
 
 // ---------------------------------------------------------------------------
 // Capacities. All storage is statically allocated: the ESP32 has no room for
@@ -82,15 +100,24 @@ constexpr uint32_t LOG_FLUSH_MS = 5000;
 constexpr uint32_t REDRAW_MIN_MS = 250;      // ceiling on dashboard repaints
 
 // ---------------------------------------------------------------------------
-// Palette: 1980s test equipment. Amber and green on near-black.
+// Palette: flat, saturated, and deliberately small.
+//
+// The Discovery's screens carry no gradients, no bevels and -- importantly --
+// almost no grey: structure is drawn by putting one saturated hue against
+// black, never by shading. Unlit meter segments are therefore a dark mix of
+// their own hue (see shade() in ui.cpp) rather than a grey.
+//
+// Names are kept from the previous palette so model.cpp keeps compiling; the
+// values are new.
 // ---------------------------------------------------------------------------
 constexpr uint16_t COL_BLACK = 0x0000;
-constexpr uint16_t COL_DIM = 0x18C3;    // unlit meter cells only
-constexpr uint16_t COL_MUTED = 0x7BEF;  // secondary text; COL_DIM is unreadable
-constexpr uint16_t COL_GRID = 0x4A49;
-constexpr uint16_t COL_PALE = 0xBDF7;
-constexpr uint16_t COL_GREEN = 0x07E0;
-constexpr uint16_t COL_AMBER = 0xFFE0;
-constexpr uint16_t COL_RED = 0xF800;
-constexpr uint16_t COL_CYAN = 0x07FF;
-constexpr uint16_t COL_BLUE = 0x3C9F;
+constexpr uint16_t COL_AMBER = 0xFBC0;    // #FF7900 Discovery orange, lead accent
+constexpr uint16_t COL_CYAN = 0x06BF;     // #00D7FF ice blue, secondary readouts
+constexpr uint16_t COL_BLUE = 0x4BDF;     // #4A79FF cool panels; 5.5:1 on black
+constexpr uint16_t COL_MAGENTA = 0xF890;  // #FF1084 the diagnostic screen
+constexpr uint16_t COL_GREEN = 0x0680;    // #00D200 nominal
+constexpr uint16_t COL_RED = 0xF800;      // #FF0000 failed
+constexpr uint16_t COL_PALE = 0xD6B8;     // #D6D7C5 bone white, primary text
+constexpr uint16_t COL_MUTED = 0x7BCF;    // #7B797B secondary text
+constexpr uint16_t COL_GRID = 0x5AEB;     // #5A5D5A present but inactive; skipped
+constexpr uint16_t COL_DIM = 0x2124;      // #212421 disabled rows only

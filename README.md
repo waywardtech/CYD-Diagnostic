@@ -2,22 +2,30 @@
 
 **A pocket, USB-powered front panel for computers that have no screen.**
 
-Plug a Cheap Yellow Display (ESP32-2432S028R) into a prepared computer,
-Raspberry Pi, or Mac. A small read-only agent on the host streams compact JSON
-down the USB serial link. The CYD renders a deliberately blocky 1980s
-test-equipment dashboard, enumerates **everything attached to that machine**,
-runs a **full system diagnostic**, records the session to microSD, and keeps
-logs from every host it visits.
+Plug a Cheap Yellow Display (ESP32-2432S028R) into a prepared computer, Libre
+Computer board, Raspberry Pi, or Mac. A small read-only agent on the host
+streams compact JSON down the USB serial link. The CYD enumerates **everything
+attached to that machine**, runs a **full system diagnostic**, records the
+session to microSD, and keeps logs from every host it visits — on a panel
+modelled on the Discovery's instrument displays in *2001: A Space Odyssey*.
 
 ```
-┌─ SYSTEM INSPECTOR ───────── LIVE ─┐   DEVICES  →  14 categories, every
-│ system disk 97% full              │              peripheral the host can see
-│ ┌CPU LOAD┐ ┌MEMORY ┐ ┌DISK USED┐  │   DIAG     →  32 checks, pass/warn/fail
-│ │  35%   │ │  63%  │ │   97%   │  │   SELF     →  the CYD's own hardware
-│ └────────┘ └───────┘ └─────────┘  │              plus an I2C bus scan
-│ 57 devices | 1 warn 1 fail        │   MENU     →  rescan, history, Wi-Fi
-└ DEVICES │ DIAG │ SELF │ MENU ─────┘
+█ SYS │ S Y S T E M   I N S P E C T O R ███████████████ ▐LIVE▌
+  pi4-kitchen / Raspberry Pi 4 Model B
+█CPU      01█ █MEM      02█ █STO      03█   DEV  →  14 categories, every
+  3 2 %         5 8 %         7 1 %           peripheral the host can see
+  ██████░░░░    ███████░░░    ████████░░   DGN  →  32 checks, pass/warn/fail
+  ▂▃▄▃▂▃▄▅▄▃    ▅▅▆▅▅▆▆▅▅▆    ▇▇▇▇▇▇▇▇▇▇   CYD  →  the display's own hardware
+█NET      04█ █I/O      05█ █THM      06█           plus an I2C bus scan
+  0.1MB/s       0.3MB/s       6 2 C        CMD  →  rescan, history, Wi-Fi
+█ 39 DEV   19 PASS   4 WARN   0 FAIL ████████████████████
+█▌  DEV  ▐█▌  DGN  ▐█▌  CYD  ▐█▌  CMD  ▐█
 ```
+
+A tile is not outlined in its status colour — it *is* its status colour, with
+the mnemonic knocked out in black, so a panel going solid red reads across a
+room. [`DESIGN.md`](DESIGN.md) is the full contract: the five drawing
+primitives, the measured contrast of every hue, and the fixed pixel bands.
 
 ## What it tells you
 
@@ -41,7 +49,7 @@ state (failed services, pending reboot, clock sync, log volume, device problem
 codes). Each one reports pass, warn, fail, info or **skip with a reason** — a
 check that could not run never pretends to have passed.
 
-**It identifies itself.** The SELF screen reports the ESP32's silicon
+**It identifies itself.** The CYD screen reports the ESP32's silicon
 revision, flash and PSRAM, heap and largest free block, reset reason, microSD
 card, link statistics, and scans its own I2C header for attached sensors.
 
@@ -92,14 +100,32 @@ backlight.
 
 ## 1. Flash the CYD
 
+If the CYD is plugged into *this* machine:
+
 ```bash
 cd firmware
 pio run -e cyd_ili9341 -t upload
 pio device monitor -b 115200
 ```
 
-The first screen shows `WAITING FOR HOST` with a `WAIT` chip in the corner.
-That chip is the link state on every screen: `WAIT`, `LIVE`, `STALE` (no
+If the CYD is plugged into the machine you want to inspect — a Libre Computer
+board, a Pi, a headless server — then that machine has to do the flashing,
+because the CYD is a USB device and only its host can talk to it.
+`tools/deploy.sh` does the whole round trip over SSH: identify the board, copy
+the agent, install it in a virtualenv, write the firmware, and self-test.
+
+```bash
+tools/build-image.sh                     # one merged .bin per panel variant
+tools/deploy.sh user@host --probe-only   # identify the board, change nothing
+tools/deploy.sh user@host                # install and flash
+```
+
+`--probe-only` writes nothing; it prints the model, SoC, memory, OS, the serial
+ports with their USB vendor:product ids, and whether your account is in
+`dialout`. Run it first.
+
+The first screen shows `WAITING FOR HOST` with a `WAIT` window in the header.
+That window is the link state on every screen: `WAIT`, `LIVE`, `STALE` (no
 snapshot for 5 s) or `LOST` (12 s). While waiting, the CYD asks the host to
 announce itself every 5 seconds, so it recovers on its own if you reset the
 display while the agent keeps running.
@@ -151,7 +177,7 @@ launchd, or a Windows scheduled task).
 
 Everything runs unprivileged. A few details need more: SMART attributes via
 `smartctl`, BitLocker protection state, and the macOS time policy. Run the
-agent with `sudo` (or as administrator) if you want those, and the SELF screen
+agent with `sudo` (or as administrator) if you want those, and the CYD screen
 will say `running elevated`. Unprivileged is the safer default and the panel
 labels what it skipped.
 
@@ -160,6 +186,7 @@ labels what it skipped.
 ```bash
 cd host-agent && python -m pytest        # 42 tests, no hardware required
 cd firmware   && pio run                 # builds both panel variants
+python -m http.server 8777 --directory simulator   # look at all ten screens
 ```
 
 The test suite runs the real collectors against the machine running it and

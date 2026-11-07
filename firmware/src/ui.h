@@ -29,6 +29,10 @@ Metric uiTileMetric(int index);
 
 // Paging ------------------------------------------------------------------
 int uiRowsPerPage(int rowHeight);
+// Top of the scrolling list in the current view. The diagnostics screen gives
+// its first 16 px to the verdict bar, so this is not always CONTENT_Y -- both
+// the renderer and the touch router in main.cpp read it.
+int uiListTop();
 // Index of the first list item currently drawn (the scroll position).
 int uiFirstVisibleRow();
 void uiScroll(int delta, int itemCount, int rowHeight);

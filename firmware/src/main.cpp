@@ -31,9 +31,6 @@ uint32_t lastTouchAt = 0;
 uint32_t lastValueRefresh = 0;
 uint32_t lastHelloRequest = 0;
 uint32_t lastFlushAt = 0;
-constexpr int DEVICE_ROW_H = 28;
-constexpr int CHECK_ROW_H = 28;
-
 // How many rows the current list view draws, used for hit testing and paging.
 int currentListCount() {
   const Context& context = displayed();
@@ -141,7 +138,7 @@ void handleDeviceGroupsTouch(int x, int y) {
   if (nav == 3) { requestInventory(); return; }
   if (nav > 0) { handleListNav(nav); return; }
   int rows = uiRowsPerPage(ROW_H);
-  int row = uiRowHit(y, HEADER_H + 6, ROW_H, rows);
+  int row = uiRowHit(y, uiListTop(), ROW_H, rows);
   if (row < 0) return;
   // uiRowHit is page-relative, so add the scroll position back in.
   int group = nthPopulatedGroup(displayed(), row + uiFirstVisibleRow());
@@ -181,7 +178,7 @@ void handleHistoryTouch(int x, int y) {
   if (nav == 3) { if (reviewingHistory) returnToLive(); return; }
   if (nav > 0) { handleListNav(nav); return; }
   int rows = uiRowsPerPage(ROW_H);
-  int row = uiRowHit(y, HEADER_H + 6, ROW_H, rows);
+  int row = uiRowHit(y, uiListTop(), ROW_H, rows);
   if (row < 0) return;
   int index = row + uiFirstVisibleRow();
   if (index < 0 || index >= sessionCount) return;
@@ -193,7 +190,7 @@ void handleHistoryTouch(int x, int y) {
 
 void handleMenuTouch(int x, int y) {
   if (uiNavHit(x, y) == 0) { goTo(View::DASHBOARD); return; }
-  int row = uiRowHit(y, HEADER_H + 6, ROW_H, 6);
+  int row = uiRowHit(y, uiListTop(), ROW_H, 6);
   switch (row) {
     case 0: requestInventory(); goTo(View::DEVICE_GROUPS_VIEW); break;
     case 1: requestDiagnostics(); goTo(View::DIAGNOSTICS); break;

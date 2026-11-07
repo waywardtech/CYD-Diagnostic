@@ -10,24 +10,90 @@
 #include "selftest.h"
 #include "wifi_portal.h"
 
+// ---------------------------------------------------------------------------
+// The visual language here is the Discovery's instrument panels from 2001.
+// Five primitives carry all of it:
+//
+//   tracked()   wide letter-spaced caps, standing in for Eurostile Extended
+//   slab()      reverse video -- a solid block of hue, label punched out black
+//   window()    the inverse: a black cut-out inset into a bar of colour
+//   brackets()  corner ticks instead of a drawn rectangle
+//   segments()  discrete meter cells, unlit ones shaded from their own hue
+//
+// Two rules keep it legible rather than merely stylish:
+//
+//   1. Tracking is for labels, codes and verdicts. Data strings and prose stay
+//      at the font's own 6 px advance -- a 40-character device name tracked to
+//      8 px per glyph does not fit on a 320 px panel, and the film's own
+//      panels paired tracked headings with dense untracked numeric columns.
+//   2. No grey draws structure. Inactive cells are a dark mix of their own
+//      hue; the only muted tones in the palette are for text that is
+//      genuinely secondary, and for rows that are genuinely disabled.
+// ---------------------------------------------------------------------------
+
 namespace {
 
-constexpr int CHAR_W = 6;   // default LovyanGFX font, size 1
+constexpr int CHAR_W = 6;  // default LovyanGFX font, size 1
 constexpr int CHAR_H = 8;
 constexpr int NAV_COUNT = 4;
-constexpr int NAV_GAP = 3;
-constexpr int NAV_W = (SCREEN_W - NAV_GAP * (NAV_COUNT + 1)) / NAV_COUNT;
+constexpr int NAV_W = 78;
+constexpr int NAV_STRIDE = 80;
+constexpr int NAV_LEFT = 1;
 
 int scrollOffset = 0;
 bool problemsOnly = false;
 
-int navX(int index) { return NAV_GAP + index * (NAV_W + NAV_GAP); }
+int navX(int index) { return NAV_LEFT + index * NAV_STRIDE; }
 
-void printClipped(int x, int y, const char* text, int maxChars, uint16_t colour,
-                  uint8_t size = 1, uint16_t background = COL_BLACK) {
+// --------------------------------------------------------------- primitives
+
+// Scales an RGB565 colour towards black, channel by channel. Used for unlit
+// meter cells and faint rules so that no part of the panel needs a grey.
+uint16_t shade(uint16_t colour, uint8_t numerator, uint8_t denominator) {
+  if (denominator == 0) return COL_BLACK;
+  uint32_t r = (colour >> 11) & 0x1F;
+  uint32_t g = (colour >> 5) & 0x3F;
+  uint32_t b = colour & 0x1F;
+  r = r * numerator / denominator;
+  g = g * numerator / denominator;
+  b = b * numerator / denominator;
+  return static_cast<uint16_t>((r << 11) | (g << 5) | b);
+}
+
+// The gap between glyphs stays constant as the type grows: scaling it too
+// would push a seven-character reading past the edge of its tile.
+int trackAdvance(int size) { return CHAR_W * size + (TRACK_ADV - CHAR_W); }
+
+int trackedWidth(const char* text, int size = 1) {
+  if (text == nullptr) return 0;
+  int length = static_cast<int>(strlen(text));
+  if (length == 0) return 0;
+  return length * trackAdvance(size) - (TRACK_ADV - CHAR_W);
+}
+
+// Draws text one glyph at a time with a wider advance than the font's own.
+// Background is always transparent: callers clear the band first, which is
+// also what keeps the 1 Hz value refresh from strobing the whole screen.
+void tracked(int x, int y, const char* text, uint16_t colour, int size = 1,
+             int maxChars = 64) {
   if (text == nullptr) return;
   lcd.setTextSize(size);
-  lcd.setTextColor(colour, background);
+  lcd.setTextColor(colour);
+  int advance = trackAdvance(size);
+  int drawn = 0;
+  for (const char* p = text; *p != '\0' && drawn < maxChars; ++p, ++drawn) {
+    lcd.setCursor(x + drawn * advance, y);
+    lcd.write(*p);
+  }
+}
+
+// Untracked, for data strings and prose. Truncates with a tilde rather than
+// running off the edge of the panel.
+void printClipped(int x, int y, const char* text, int maxChars, uint16_t colour,
+                  uint8_t size = 1) {
+  if (text == nullptr) return;
+  lcd.setTextSize(size);
+  lcd.setTextColor(colour);
   lcd.setCursor(x, y);
   int limit = maxChars / size;
   int length = static_cast<int>(strlen(text));
@@ -39,14 +105,116 @@ void printClipped(int x, int y, const char* text, int maxChars, uint16_t colour,
   lcd.write('~');
 }
 
-void button(int x, int y, int w, int h, const char* text, uint16_t colour) {
-  lcd.drawRoundRect(x, y, w, h, 4, colour);
+// Reverse video. The signature graphic of the whole interface: a filled block
+// of one hue with its label knocked out in black. `text` may be null to fill
+// the block and label it separately.
+void slab(int x, int y, int w, int h, const char* text, uint16_t colour,
+          int size = 1) {
+  lcd.fillRect(x, y, w, h, colour);
   if (text == nullptr) return;
-  int width = static_cast<int>(strlen(text)) * CHAR_W;
+  int width = trackedWidth(text, size);
   int textX = x + (w - width) / 2;
   if (textX < x + 2) textX = x + 2;
-  printClipped(textX, y + (h - CHAR_H) / 2, text, (w - 4) / CHAR_W, colour);
+  int maxChars = (w - 4) / trackAdvance(size);
+  tracked(textX, y + (h - CHAR_H * size) / 2, text, COL_BLACK, size, maxChars);
 }
+
+// A slab labelled from the left edge, with an optional right-aligned code.
+// This is how every panel in the film identified itself: mnemonic, then index.
+void slabCoded(int x, int y, int w, int h, const char* label, const char* code,
+               uint16_t colour) {
+  lcd.fillRect(x, y, w, h, colour);
+  int top = y + (h - CHAR_H) / 2;
+  if (label != nullptr) tracked(x + 3, top, label, COL_BLACK, 1, (w - 6) / TRACK_ADV);
+  if (code != nullptr) {
+    tracked(x + w - 3 - trackedWidth(code), top, code, COL_BLACK, 1, 6);
+  }
+}
+
+// The inverse of a slab: a black cut-out inset into a bar of colour, with the
+// text in its own hue. Lets a status colour survive on a coloured header.
+void window(int x, int y, int w, int h, const char* text, uint16_t colour) {
+  lcd.fillRect(x, y, w, h, COL_BLACK);
+  if (text == nullptr) return;
+  int width = trackedWidth(text);
+  tracked(x + (w - width) / 2, y + (h - CHAR_H) / 2, text, colour, 1,
+          (w - 2) / TRACK_ADV);
+}
+
+// Corner ticks rather than a drawn box. Reads as a bounded readout at a
+// quarter of the pixels, and matches how the film framed its data fields.
+void brackets(int x, int y, int w, int h, uint16_t colour, int arm = 6) {
+  lcd.drawFastHLine(x, y, arm, colour);
+  lcd.drawFastVLine(x, y, arm, colour);
+  lcd.drawFastHLine(x + w - arm, y, arm, colour);
+  lcd.drawFastVLine(x + w - 1, y, arm, colour);
+  lcd.drawFastHLine(x, y + h - 1, arm, colour);
+  lcd.drawFastVLine(x, y + h - arm, arm, colour);
+  lcd.drawFastHLine(x + w - arm, y + h - 1, arm, colour);
+  lcd.drawFastVLine(x + w - 1, y + h - arm, arm, colour);
+}
+
+// Discrete meter cells. Unlit cells are the same hue at a fifth brightness,
+// so an empty meter still states which instrument it belongs to.
+void segments(int x, int y, int w, int h, float ratio, uint16_t colour,
+              int count = 12) {
+  if (count < 1) count = 1;
+  int cell = (w + 1) / count - 1;
+  if (cell < 1) cell = 1;
+  int stride = cell + 1;
+  int lit = isnan(ratio) ? 0 : static_cast<int>(lroundf(ratio * count));
+  if (lit < 0) lit = 0;
+  if (lit > count) lit = count;
+  uint16_t off = shade(colour, 1, 5);
+  for (int i = 0; i < count; ++i) {
+    lcd.fillRect(x + i * stride, y, cell, h, i < lit ? colour : off);
+  }
+}
+
+// A column chart, not a polyline. Solid columns rising from the baseline with
+// a bright cap read correctly at this size and belong to the same family of
+// shapes as the segment meters.
+void drawTrace(int x, int y, int width, int height, const Series& series,
+               float maximum, uint16_t colour, bool baseline) {
+  lcd.fillRect(x, y, width, height, COL_BLACK);
+  uint16_t body = shade(colour, 2, 5);
+  int columns = width / 2;
+  if (columns > HISTORY_POINTS) columns = HISTORY_POINTS;
+  if (columns < 1) return;
+  for (int c = 0; c < columns; ++c) {
+    // Right-align the newest sample: the history is filled from index 0, so
+    // a part-full series should hug the right edge of the field, not the left.
+    int index = HISTORY_POINTS - columns + c;
+    float value = series.at(index);
+    if (isnan(value)) continue;
+    float ratio = safeRatio(value, maximum);
+    int tall = static_cast<int>(ratio * (height - 1));
+    if (tall < 1) tall = 1;
+    if (tall > height) tall = height;
+    int px = x + c * 2;
+    lcd.fillRect(px, y + height - tall, 2, tall, body);
+    lcd.fillRect(px, y + height - tall, 2, 1, colour);
+  }
+  if (baseline) lcd.drawFastHLine(x, y + height - 1, width, shade(colour, 3, 5));
+}
+
+// Formats a metric value with its unit into `out`.
+void metricText(char* out, size_t size, const Metrics& metrics, Metric metric) {
+  float value = metricValue(metrics, metric);
+  if (isnan(value)) {
+    snprintf(out, size, "---");
+    return;
+  }
+  if (metric == Metric::NETWORK || metric == Metric::DISK_IO) {
+    float megabytes = value / (1024.0f * 1024.0f);
+    snprintf(out, size, megabytes < 10.0f ? "%.1f%s" : "%.0f%s", megabytes,
+             metricUnit(metric));
+    return;
+  }
+  snprintf(out, size, value < 10.0f ? "%.1f%s" : "%.0f%s", value, metricUnit(metric));
+}
+
+// ------------------------------------------------------------- chrome / link
 
 const char* linkLabel() {
   switch (hostLink.state) {
@@ -66,20 +234,84 @@ uint16_t linkColour() {
   }
 }
 
-void drawHeader(const char* title, const char* subtitle) {
-  lcd.fillRect(0, 0, SCREEN_W, HEADER_H, COL_BLACK);
-  printClipped(6, 4, title, 22, COL_GREEN, 2);
-  // Link chip, right aligned. Shown on every screen: the operator should never
-  // have to guess whether the numbers on screen are still arriving.
-  const char* state = reviewingHistory ? "SAVED" : linkLabel();
-  uint16_t colour = reviewingHistory ? COL_CYAN : linkColour();
-  int width = static_cast<int>(strlen(state)) * CHAR_W + 8;
-  lcd.drawRoundRect(SCREEN_W - width - 4, 4, width, 13, 3, colour);
-  printClipped(SCREEN_W - width, 7, state, 8, colour);
-  if (subtitle != nullptr) printClipped(6, 22, subtitle, 50, COL_PALE);
-  lcd.drawFastHLine(0, HEADER_H, SCREEN_W, COL_GRID);
+// Each screen owns a hue. The film gave every console its own colour field and
+// it is what makes a glance at the panel enough to know where you are.
+uint16_t viewAccent() {
+  switch (view) {
+    case View::DASHBOARD:
+    case View::DETAIL: return COL_AMBER;
+    case View::DEVICE_GROUPS_VIEW:
+    case View::DEVICE_LIST: return COL_CYAN;
+    case View::DIAGNOSTICS: return COL_MAGENTA;
+    case View::SELF:
+    case View::HISTORY: return COL_BLUE;
+    case View::MENU:
+    case View::EVENTS: return COL_GREEN;
+    case View::SETTINGS: return COL_CYAN;
+    default: return COL_PALE;
+  }
 }
 
+// Three-letter panel mnemonics, in the manner of the Discovery's NAV / ATM /
+// COM / VEH readouts. Honest abbreviations, not invented ones.
+const char* metricCode(Metric metric);
+
+const char* viewCode() {
+  switch (view) {
+    case View::DASHBOARD: return "SYS";
+    case View::DETAIL: return metricCode(selectedMetric);
+    case View::DEVICE_GROUPS_VIEW:
+    case View::DEVICE_LIST: return "DEV";
+    case View::DIAGNOSTICS: return "DGN";
+    case View::SELF: return "CYD";
+    case View::HISTORY: return "LOG";
+    case View::MENU: return "CMD";
+    case View::EVENTS: return "EVT";
+    case View::SETTINGS: return "COM";
+    default: return "---";
+  }
+}
+
+// The header bar: one solid band of the screen's hue with its code and title
+// punched out in black, and the link state in a black window at the right so
+// that green / amber / red survives on a coloured field.
+void drawHeader(const char* title) {
+  uint16_t accent = viewAccent();
+  lcd.fillRect(0, 0, SCREEN_W, HEADER_H, accent);
+
+  const char* state = reviewingHistory ? "SAVED" : linkLabel();
+  uint16_t stateColour = reviewingHistory ? COL_CYAN : linkColour();
+  int windowW = trackedWidth(state) + 10;
+  window(SCREEN_W - windowW - 3, 3, windowW, HEADER_H - 6, state, stateColour);
+
+  const char* code = viewCode();
+  tracked(5, 6, code, COL_BLACK);
+  int titleX = 5 + trackedWidth(code) + 10;
+  // A short vertical rule separates the mnemonic from the title, as on the
+  // film's panels where the code sat in its own cell.
+  lcd.drawFastVLine(titleX - 6, 4, HEADER_H - 8, COL_BLACK);
+  int room = (SCREEN_W - windowW - 8) - titleX;
+  tracked(titleX, 6, title, COL_BLACK, 1, room / TRACK_ADV);
+}
+
+void drawSubtitle(const char* text, uint16_t colour) {
+  lcd.fillRect(0, SUBTITLE_Y - 2, SCREEN_W, 12, COL_BLACK);
+  if (text != nullptr) printClipped(5, SUBTITLE_Y, text, 52, colour);
+}
+
+// The page counter lives at the right of the subtitle row, so the data field
+// never has to give up a line to it.
+void drawPageCounter(int first, int last, int total, const char* suffix) {
+  if (total <= 0) return;
+  char text[28];
+  snprintf(text, sizeof(text), "%d-%d/%d%s", first, last, total,
+           suffix != nullptr ? suffix : "");
+  int width = static_cast<int>(strlen(text)) * CHAR_W;
+  printClipped(SCREEN_W - 5 - width, SUBTITLE_Y, text, 26, COL_GRID);
+}
+
+// Four flat colour blocks, edge to edge. Reverse video again: the label is
+// black on the hue, which is what the Discovery's console rows looked like.
 void drawNav() {
   const char* labels[NAV_COUNT] = {nullptr, nullptr, nullptr, nullptr};
   uint16_t colours[NAV_COUNT] = {COL_PALE, COL_PALE, COL_PALE, COL_PALE};
@@ -87,234 +319,219 @@ void drawNav() {
   lcd.fillRect(0, NAV_Y - 2, SCREEN_W, SCREEN_H - NAV_Y + 2, COL_BLACK);
   for (int i = 0; i < NAV_COUNT; ++i) {
     if (labels[i] == nullptr) continue;
-    button(navX(i), NAV_Y, NAV_W, NAV_H, labels[i], colours[i]);
+    slab(navX(i), NAV_Y, NAV_W, NAV_H, labels[i], colours[i]);
   }
 }
 
-void pixelMeter(int x, int y, int width, int height, float ratio) {
-  constexpr int ROWS = 6;
-  constexpr int COLS = 16;
-  int cellW = (width - COLS) / COLS;
-  int cellH = (height - ROWS) / ROWS;
-  if (cellW < 1) cellW = 1;
-  if (cellH < 1) cellH = 1;
-  int active = isnan(ratio) ? 0 : static_cast<int>(lroundf(ratio * ROWS * COLS));
-  if (active < 0) active = 0;
-  if (active > ROWS * COLS) active = ROWS * COLS;
-  for (int row = ROWS - 1; row >= 0; --row) {
-    for (int col = 0; col < COLS; ++col) {
-      int index = (ROWS - 1 - row) * COLS + col;
-      uint16_t colour = index < active
-                            ? meterColour(static_cast<float>(index + 1) / (ROWS * COLS))
-                            : COL_DIM;
-      lcd.fillRect(x + col * (cellW + 1), y + row * (cellH + 1), cellW, cellH, colour);
-    }
-  }
-}
-
-void drawTrace(int x, int y, int width, int height, const Series& series, float maximum, bool grid) {
-  lcd.fillRect(x, y, width, height, COL_BLACK);
-  if (grid) {
-    for (int row = 0; row <= 4; ++row) lcd.drawFastHLine(x, y + row * height / 4, width, COL_GRID);
-    for (int col = 0; col <= 6; ++col) lcd.drawFastVLine(x + col * width / 6, y, height, COL_GRID);
-  }
-  int previousX = -1;
-  int previousY = -1;
-  for (int i = 0; i < HISTORY_POINTS; ++i) {
-    float value = series.at(i);
-    if (isnan(value)) {
-      previousX = -1;
-      continue;
-    }
-    float ratio = safeRatio(value, maximum);
-    int px = x + i * (width - 2) / (HISTORY_POINTS - 1);
-    int py = y + height - 2 - static_cast<int>(ratio * (height - 3));
-    uint16_t colour = meterColour(ratio);
-    if (previousX >= 0) lcd.drawLine(previousX, previousY, px, py, colour);
-    lcd.fillRect(px, py - 1, 2, 2, colour);
-    previousX = px;
-    previousY = py;
-  }
-}
-
-// Formats a metric value with its unit into `out`.
-void metricText(char* out, size_t size, const Metrics& metrics, Metric metric) {
-  float value = metricValue(metrics, metric);
-  if (isnan(value)) {
-    snprintf(out, size, "---");
-    return;
-  }
-  if (metric == Metric::NETWORK || metric == Metric::DISK_IO) {
-    float megabytes = value / (1024.0f * 1024.0f);
-    snprintf(out, size, megabytes < 10.0f ? "%.1f%s" : "%.0f%s", megabytes, metricUnit(metric));
-    return;
-  }
-  snprintf(out, size, value < 10.0f ? "%.1f%s" : "%.0f%s", value, metricUnit(metric));
+// A full-width verdict bar. Used where a screen has one overall answer.
+void drawVerdictBar(int y, const char* text, uint16_t colour) {
+  slab(0, y, SCREEN_W, 10, nullptr, colour);
+  tracked(5, y + 1, text, COL_BLACK, 1, (SCREEN_W - 10) / TRACK_ADV);
 }
 
 // ---------------------------------------------------------------- dashboard
 
-constexpr int TILE_W = 100;
-constexpr int TILE_H = 76;
-constexpr int TILE_X[3] = {4, 110, 216};
-constexpr int TILE_Y[2] = {46, 128};
+constexpr int TILE_W = 104;
+constexpr int TILE_H = 78;
+constexpr int TILE_X[3] = {2, 108, 214};
+constexpr int TILE_Y[2] = {CONTENT_Y, CONTENT_Y + 82};
+constexpr int SUMMARY_Y = 200;
+
 const Metric kTileMetric[6] = {Metric::CPU,     Metric::MEMORY,  Metric::DISK,
                                Metric::NETWORK, Metric::DISK_IO, Metric::TEMPERATURE};
+// Panel mnemonics for the six tiles, with their index as the film would have
+// printed it: a code and a number, nothing else.
+const char* kTileCode[6] = {"CPU", "MEM", "STO", "NET", "I/O", "THM"};
+const char* kTileIndex[6] = {"01", "02", "03", "04", "05", "06"};
 
 void tileBounds(int index, int& x, int& y) {
   x = TILE_X[index % 3];
   y = TILE_Y[index / 3];
 }
 
-void drawTileFrame(int index) {
-  int x, y;
-  tileBounds(index, x, y);
+// The tile's hue is its status, not its identity: a panel that goes solid
+// orange or red is the alert, exactly as the film used it. Identity is carried
+// by the mnemonic, which stays legible in black on every one of those hues.
+uint16_t tileHue(int index) {
+  const Context& context = displayed();
   Metric metric = kTileMetric[index];
-  lcd.drawRoundRect(x, y, TILE_W, TILE_H, 5, COL_GRID);
-  printClipped(x + 5, y + 5, metricLabel(metric), 15, COL_PALE);
+  float value = metricValue(context.metrics, metric);
+  if (isnan(value)) return COL_GRID;
+  return meterColour(safeRatio(value, metricMaximum(metric)));
 }
 
-void drawTileValues(int index) {
+void drawTile(int index) {
   int x, y;
   tileBounds(index, x, y);
   Metric metric = kTileMetric[index];
   const Context& context = displayed();
   float value = metricValue(context.metrics, metric);
   float ratio = safeRatio(value, metricMaximum(metric));
+  uint16_t hue = tileHue(index);
+
+  slabCoded(x, y, TILE_W, 11, kTileCode[index], kTileIndex[index], hue);
 
   char text[16];
   metricText(text, sizeof(text), context.metrics, metric);
-  lcd.fillRect(x + 4, y + 16, TILE_W - 8, 16, COL_BLACK);
-  printClipped(x + 5, y + 17, text, TILE_W - 10, meterColour(ratio), 2);
-  pixelMeter(x + 5, y + 36, TILE_W - 10, 12, ratio);
-  drawTrace(x + 5, y + 52, TILE_W - 10, 20, context.series[static_cast<int>(metric)],
-            metricMaximum(metric), false);
+  lcd.fillRect(x, y + 12, TILE_W, 19, COL_BLACK);
+  tracked(x + 3, y + 14, text, isnan(value) ? COL_GRID : COL_PALE, 2, 7);
+
+  segments(x + 2, y + 33, TILE_W - 4, 8, ratio, hue, 10);
+  drawTrace(x + 2, y + 44, TILE_W - 4, 32, context.series[static_cast<int>(metric)],
+            metricMaximum(metric), hue, true);
 }
 
 void dashboardSubtitle(char* out, size_t size) {
   const Context& context = displayed();
   const HostInfo& host = context.host;
   if (!host.valid) {
-    snprintf(out, size, "no host yet - start the agent");
+    snprintf(out, size, "NO HOST - START THE AGENT");
     return;
   }
   if (context.healthCount > 0) {
     snprintf(out, size, "%s", context.health[0]);
     return;
   }
-  if (host.model[0] != '\0') snprintf(out, size, "%s - %s", host.name, host.model);
+  if (host.model[0] != '\0') snprintf(out, size, "%s / %s", host.name, host.model);
   else snprintf(out, size, "%s", host.name);
+}
+
+void drawDashboardSummary() {
+  const Context& context = displayed();
+  const Diagnostics& diagnostics = context.diagnostics;
+  int devices = totalDevices(context);
+  char text[56];
+  if (diagnostics.valid) {
+    snprintf(text, sizeof(text), "%d DEV   %u PASS   %u WARN   %u FAIL", devices,
+             static_cast<unsigned>(diagnostics.passed),
+             static_cast<unsigned>(diagnostics.warned),
+             static_cast<unsigned>(diagnostics.failed));
+  } else if (devices > 0) {
+    snprintf(text, sizeof(text), "%d DEV   DIAGNOSTIC PENDING", devices);
+  } else {
+    snprintf(text, sizeof(text), "AWAITING INVENTORY");
+  }
+  uint16_t colour = diagnostics.failed > 0   ? COL_RED
+                    : diagnostics.warned > 0 ? COL_AMBER
+                    : diagnostics.valid      ? COL_GREEN
+                                             : COL_GRID;
+  drawVerdictBar(SUMMARY_Y, text, colour);
 }
 
 void renderDashboard() {
   char subtitle[96];
   dashboardSubtitle(subtitle, sizeof(subtitle));
-  const Context& context = displayed();
-  drawHeader("SYSTEM INSPECTOR", subtitle);
-  // Health lines are warnings from the host; colour them, not the host name.
-  if (context.healthCount > 0) printClipped(6, 22, subtitle, 50, COL_AMBER);
-  for (int i = 0; i < 6; ++i) {
-    drawTileFrame(i);
-    drawTileValues(i);
-  }
-  int devices = totalDevices(context);
-  const Diagnostics& diagnostics = context.diagnostics;
-  char footer[52];
-  if (diagnostics.valid) {
-    snprintf(footer, sizeof(footer), "%d devices | %u warn %u fail", devices,
-             static_cast<unsigned>(diagnostics.warned), static_cast<unsigned>(diagnostics.failed));
-  } else if (devices > 0) {
-    snprintf(footer, sizeof(footer), "%d devices | scanning...", devices);
-  } else {
-    snprintf(footer, sizeof(footer), "waiting for inventory");
-  }
-  uint16_t colour = diagnostics.failed > 0 ? COL_RED
-                    : diagnostics.warned > 0 ? COL_AMBER
-                                             : COL_PALE;
-  lcd.fillRect(0, 207, SCREEN_W, CHAR_H, COL_BLACK);
-  printClipped(6, 207, footer, 52, colour);
+  drawHeader("SYSTEM INSPECTOR");
+  drawSubtitle(subtitle, displayed().healthCount > 0 ? COL_AMBER : COL_PALE);
+  for (int i = 0; i < 6; ++i) drawTile(i);
+  drawDashboardSummary();
   drawNav();
 }
 
 void refreshDashboard() {
-  for (int i = 0; i < 6; ++i) drawTileValues(i);
+  for (int i = 0; i < 6; ++i) drawTile(i);
   char subtitle[96];
   dashboardSubtitle(subtitle, sizeof(subtitle));
-  lcd.fillRect(0, 21, SCREEN_W - 70, 10, COL_BLACK);
-  printClipped(6, 22, subtitle, 40, displayed().healthCount > 0 ? COL_AMBER : COL_PALE);
-  // The link chip changes without any record arriving, so repaint it too.
+  drawSubtitle(subtitle, displayed().healthCount > 0 ? COL_AMBER : COL_PALE);
+  drawDashboardSummary();
+  // The link window changes without any record arriving, so repaint it too.
   const char* state = reviewingHistory ? "SAVED" : linkLabel();
   uint16_t colour = reviewingHistory ? COL_CYAN : linkColour();
-  int width = static_cast<int>(strlen(state)) * CHAR_W + 8;
-  lcd.fillRect(SCREEN_W - width - 5, 3, width + 5, 15, COL_BLACK);
-  lcd.drawRoundRect(SCREEN_W - width - 4, 4, width, 13, 3, colour);
-  printClipped(SCREEN_W - width, 7, state, 8, colour);
+  int windowW = trackedWidth(state) + 10;
+  lcd.fillRect(SCREEN_W - windowW - 3, 0, windowW + 3, HEADER_H, viewAccent());
+  window(SCREEN_W - windowW - 3, 3, windowW, HEADER_H - 6, state, colour);
 }
 
 // ------------------------------------------------------------------- detail
 
+const char* metricCode(Metric metric) {
+  switch (metric) {
+    case Metric::CPU: return "CPU";
+    case Metric::MEMORY: return "MEM";
+    case Metric::DISK: return "STO";
+    case Metric::NETWORK: return "NET";
+    case Metric::DISK_IO: return "I/O";
+    case Metric::TEMPERATURE: return "THM";
+    case Metric::BATTERY: return "PWR";
+    default: return "MTR";
+  }
+}
+
 void renderDetail() {
   const Context& context = displayed();
-  drawHeader(metricLabel(selectedMetric), context.host.valid ? context.host.name : "no host");
+  drawHeader(metricLabel(selectedMetric));
+  drawSubtitle(context.host.valid ? context.host.name : "NO HOST", COL_PALE);
+
   float maximum = metricMaximum(selectedMetric);
+  float value = metricValue(context.metrics, selectedMetric);
+  float ratio = safeRatio(value, maximum);
+  uint16_t hue = isnan(value) ? COL_GRID : meterColour(ratio);
   const Series& series = context.series[static_cast<int>(selectedMetric)];
 
+  // The reading, large, with its mnemonic above it in its own cell.
+  slabCoded(4, CONTENT_Y, 140, 11, metricCode(selectedMetric),
+            metricUnit(selectedMetric), hue);
   char text[16];
   metricText(text, sizeof(text), context.metrics, selectedMetric);
-  printClipped(8, 42, text, 90, meterColour(safeRatio(metricValue(context.metrics, selectedMetric), maximum)), 3);
-  pixelMeter(180, 42, 134, 30, safeRatio(metricValue(context.metrics, selectedMetric), maximum));
-  drawTrace(10, 84, 300, 86, series, maximum, true);
+  tracked(6, CONTENT_Y + 16, text, isnan(value) ? COL_GRID : COL_PALE, 3, 6);
+
+  segments(152, CONTENT_Y + 2, 164, 38, ratio, hue, 16);
+  brackets(150, CONTENT_Y, 168, 42, shade(hue, 3, 5), 7);
+
+  drawTrace(4, CONTENT_Y + 50, 312, 86, series, maximum, hue, true);
 
   float low, average, high;
-  char line[64];
+  char line[72];
   if (series.stats(low, average, high)) {
-    snprintf(line, sizeof(line), "LOW %.1f   AVG %.1f   HIGH %.1f", low, average, high);
+    snprintf(line, sizeof(line), "LOW %.1f    AVG %.1f    HIGH %.1f", low, average,
+             high);
   } else {
     snprintf(line, sizeof(line), "NO SAMPLES YET");
   }
-  printClipped(10, 176, line, 52, COL_PALE);
+  drawVerdictBar(CONTENT_Y + 142, line, hue);
 
   const Metrics& metrics = context.metrics;
-  char rxBuffer[12];
-  char txBuffer[12];
+  char a[12];
+  char b[12];
   line[0] = '\0';
   switch (selectedMetric) {
     case Metric::NETWORK:
-      formatBytes(rxBuffer, sizeof(rxBuffer), metrics.rx);
-      formatBytes(txBuffer, sizeof(txBuffer), metrics.tx);
-      snprintf(line, sizeof(line), "RX %s/s    TX %s/s", rxBuffer, txBuffer);
+      formatBytes(a, sizeof(a), metrics.rx);
+      formatBytes(b, sizeof(b), metrics.tx);
+      snprintf(line, sizeof(line), "RX %s/s    TX %s/s", a, b);
       break;
     case Metric::DISK_IO:
-      formatBytes(rxBuffer, sizeof(rxBuffer), metrics.diskRead);
-      formatBytes(txBuffer, sizeof(txBuffer), metrics.diskWrite);
-      snprintf(line, sizeof(line), "READ %s/s  WRITE %s/s", rxBuffer, txBuffer);
+      formatBytes(a, sizeof(a), metrics.diskRead);
+      formatBytes(b, sizeof(b), metrics.diskWrite);
+      snprintf(line, sizeof(line), "READ %s/s    WRITE %s/s", a, b);
       break;
     case Metric::MEMORY:
-      formatBytes(rxBuffer, sizeof(rxBuffer), metrics.memUsed);
-      formatBytes(txBuffer, sizeof(txBuffer), metrics.memTotal);
-      snprintf(line, sizeof(line), "%s of %s   SWAP %.0f%%", rxBuffer, txBuffer,
+      formatBytes(a, sizeof(a), metrics.memUsed);
+      formatBytes(b, sizeof(b), metrics.memTotal);
+      snprintf(line, sizeof(line), "%s OF %s    SWAP %.0f%%", a, b,
                isnan(metrics.swap) ? 0.0f : metrics.swap);
       break;
     case Metric::DISK:
-      formatBytes(rxBuffer, sizeof(rxBuffer), metrics.diskUsed);
-      formatBytes(txBuffer, sizeof(txBuffer), metrics.diskTotal);
-      snprintf(line, sizeof(line), "%s of %s used", rxBuffer, txBuffer);
+      formatBytes(a, sizeof(a), metrics.diskUsed);
+      formatBytes(b, sizeof(b), metrics.diskTotal);
+      snprintf(line, sizeof(line), "%s OF %s USED", a, b);
       break;
     case Metric::CPU:
       if (!isnan(metrics.load) || !isnan(metrics.freq)) {
-        snprintf(line, sizeof(line), "LOAD %.2f   %.0f MHz   %ld procs",
+        snprintf(line, sizeof(line), "LOAD %.2f    %.0f MHZ    %ld PROC",
                  isnan(metrics.load) ? 0.0f : metrics.load,
                  isnan(metrics.freq) ? 0.0f : metrics.freq,
                  static_cast<long>(metrics.processes));
       }
       break;
     case Metric::BATTERY:
-      snprintf(line, sizeof(line), "%s", metrics.batteryPlugged ? "ON AC / CHARGING" : "ON BATTERY");
+      snprintf(line, sizeof(line), "%s",
+               metrics.batteryPlugged ? "ON AC / CHARGING" : "ON BATTERY");
       break;
     default:
       break;
   }
-  if (line[0] != '\0') printClipped(10, 190, line, 52, COL_CYAN);
+  if (line[0] != '\0') printClipped(5, CONTENT_Y + 158, line, 52, COL_CYAN);
   drawNav();
 }
 
@@ -328,45 +545,61 @@ DeviceStatus worstStatus(const DeviceGroup& group) {
     DeviceStatus status = group.items[i].status;
     if (status == DeviceStatus::ERROR) return DeviceStatus::ERROR;
     if (status == DeviceStatus::WARN) worst = DeviceStatus::WARN;
-    else if (worst == DeviceStatus::UNKNOWN && status == DeviceStatus::OK) worst = DeviceStatus::OK;
+    else if (worst == DeviceStatus::UNKNOWN && status == DeviceStatus::OK)
+      worst = DeviceStatus::OK;
   }
   return worst;
+}
+
+// A list row: a solid status tab at the left edge, the label, and a right
+// aligned count in a black window. No boxes -- the tab and the rule carry it.
+void drawListRow(int y, int height, uint16_t tab, const char* label,
+                 const char* right, uint16_t rightColour, bool trackLabel) {
+  lcd.fillRect(4, y, 5, height - 4, tab);
+  if (trackLabel) {
+    tracked(15, y + (height - 4 - CHAR_H) / 2, label, COL_PALE, 1, 33);
+  } else {
+    printClipped(15, y + (height - 4 - CHAR_H) / 2, label, 48, COL_PALE);
+  }
+  if (right != nullptr) {
+    int width = trackedWidth(right);
+    tracked(SCREEN_W - 6 - width, y + (height - 4 - CHAR_H) / 2, right, rightColour,
+            1, 8);
+  }
+  lcd.drawFastHLine(4, y + height - 3, SCREEN_W - 8, shade(viewAccent(), 1, 4));
 }
 
 void renderDeviceGroups() {
   const Context& context = displayed();
   char subtitle[52];
-  snprintf(subtitle, sizeof(subtitle), "%d devices in %d categories", totalDevices(context),
-           populatedGroupCount(context));
-  drawHeader("CONNECTED", subtitle);
+  snprintf(subtitle, sizeof(subtitle), "%d DEVICES / %d CATEGORIES",
+           totalDevices(context), populatedGroupCount(context));
+  drawHeader("CONNECTED");
+  drawSubtitle(subtitle, COL_PALE);
 
   int indices[DEVICE_GROUPS];
   int available = 0;
   for (int i = 0; i < DEVICE_GROUPS; ++i) {
     if (context.groups[i].count > 0) indices[available++] = i;
   }
-  int rows = uiRowsPerPage(ROW_H);
   if (available == 0) {
-    printClipped(8, 44, "No inventory yet. Tap RESCAN to ask the host.", 52, COL_AMBER);
+    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, COL_AMBER);
+    tracked(14, CONTENT_Y + 16, "NO INVENTORY - TAP RESCAN", COL_AMBER, 1, 36);
     drawNav();
     return;
   }
+  int rows = uiRowsPerPage(ROW_H);
   for (int row = 0; row < rows; ++row) {
     int item = scrollOffset + row;
     if (item >= available) break;
     const DeviceGroup& group = context.groups[indices[item]];
-    int y = HEADER_H + 6 + row * ROW_H;
-    lcd.drawRoundRect(4, y, SCREEN_W - 8, ROW_H - 4, 3, COL_GRID);
-    lcd.fillRect(9, y + 6, 6, 6, deviceStatusColour(worstStatus(group)));
-    printClipped(20, y + 6, group.title, 36, COL_PALE);
-    char count[12];
+    char count[8];
     snprintf(count, sizeof(count), "%u", static_cast<unsigned>(group.count));
-    printClipped(SCREEN_W - 14 - static_cast<int>(strlen(count)) * CHAR_W, y + 6, count, 6, COL_CYAN);
+    drawListRow(CONTENT_Y + row * ROW_H, ROW_H, deviceStatusColour(worstStatus(group)),
+                group.title, count, COL_CYAN, true);
   }
-  char footer[40];
-  snprintf(footer, sizeof(footer), "%d-%d of %d", scrollOffset + 1,
-           min(scrollOffset + rows, available), available);
-  printClipped(6, 208, footer, 30, COL_MUTED);
+  drawPageCounter(scrollOffset + 1, min(scrollOffset + rows, available), available,
+                  nullptr);
   drawNav();
 }
 
@@ -380,29 +613,31 @@ void renderDeviceList() {
   const DeviceGroup& group = context.groups[selectedGroup];
   char subtitle[64];
   if (group.overflow > 0) {
-    snprintf(subtitle, sizeof(subtitle), "%u shown, %u more on the host",
+    snprintf(subtitle, sizeof(subtitle), "%u SHOWN / %u MORE ON HOST",
              static_cast<unsigned>(group.count), static_cast<unsigned>(group.overflow));
   } else {
-    snprintf(subtitle, sizeof(subtitle), "%u device(s)", static_cast<unsigned>(group.count));
+    snprintf(subtitle, sizeof(subtitle), "%u DEVICES",
+             static_cast<unsigned>(group.count));
   }
-  drawHeader(group.title, subtitle);
+  drawHeader(group.title);
+  drawSubtitle(subtitle, COL_PALE);
 
-  constexpr int DEVICE_ROW_H = 28;
-  int rows = (NAV_Y - 8 - (HEADER_H + 6)) / DEVICE_ROW_H;
+  int rows = uiRowsPerPage(DEVICE_ROW_H);
   for (int row = 0; row < rows; ++row) {
     int item = scrollOffset + row;
     if (item >= group.count) break;
     const Device& device = group.items[item];
-    int y = HEADER_H + 6 + row * DEVICE_ROW_H;
-    lcd.fillRect(4, y, 3, DEVICE_ROW_H - 6, deviceStatusColour(device.status));
-    printClipped(12, y + 1, device.name, 51, COL_PALE);
-    printClipped(12, y + 12, device.detail, 51, COL_MUTED);
+    int y = CONTENT_Y + row * DEVICE_ROW_H;
+    lcd.fillRect(4, y, 5, DEVICE_ROW_H - 5, deviceStatusColour(device.status));
+    // Device names and bus details are data, not labels: left untracked so a
+    // 40-character descriptor still fits across the panel.
+    printClipped(15, y + 2, device.name, 50, COL_PALE);
+    printClipped(15, y + 12, device.detail, 50, COL_MUTED);
+    lcd.drawFastHLine(4, y + DEVICE_ROW_H - 3, SCREEN_W - 8, shade(COL_CYAN, 1, 4));
   }
-  char footer[40];
-  snprintf(footer, sizeof(footer), "%d-%d of %u", scrollOffset + 1,
-           min(scrollOffset + rows, static_cast<int>(group.count)),
-           static_cast<unsigned>(group.count));
-  printClipped(6, 208, footer, 30, COL_MUTED);
+  drawPageCounter(scrollOffset + 1,
+                  min(scrollOffset + rows, static_cast<int>(group.count)),
+                  group.count, nullptr);
   drawNav();
 }
 
@@ -412,7 +647,8 @@ int visibleChecks(const Diagnostics& diagnostics, int indices[MAX_CHECKS]) {
   int count = 0;
   for (int i = 0; i < diagnostics.count; ++i) {
     CheckStatus status = diagnostics.items[i].status;
-    if (problemsOnly && status != CheckStatus::WARN && status != CheckStatus::FAIL) continue;
+    if (problemsOnly && status != CheckStatus::WARN && status != CheckStatus::FAIL)
+      continue;
     indices[count++] = i;
   }
   return count;
@@ -421,32 +657,45 @@ int visibleChecks(const Diagnostics& diagnostics, int indices[MAX_CHECKS]) {
 void renderDiagnostics() {
   const Context& context = displayed();
   const Diagnostics& diagnostics = context.diagnostics;
-  char subtitle[52];
-  if (!diagnostics.valid) {
-    snprintf(subtitle, sizeof(subtitle), "no sweep yet");
-  } else {
-    snprintf(subtitle, sizeof(subtitle), "%s  score %d  %u pass %u warn %u fail",
-             diagnostics.verdict, diagnostics.score, static_cast<unsigned>(diagnostics.passed),
-             static_cast<unsigned>(diagnostics.warned), static_cast<unsigned>(diagnostics.failed));
-  }
-  drawHeader("DIAGNOSTIC", subtitle);
-  uint16_t verdictColour = diagnostics.failed > 0 ? COL_RED
-                           : diagnostics.warned > 0 ? COL_AMBER
-                                                    : COL_GREEN;
-  if (diagnostics.valid) printClipped(6, 22, subtitle, 50, verdictColour);
+  drawHeader("DIAGNOSTIC");
 
   if (!diagnostics.valid) {
-    printClipped(8, 44, "No diagnostic yet. Tap RUN to sweep the host.", 52, COL_AMBER);
+    drawSubtitle("NO SWEEP YET", COL_AMBER);
+    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, COL_AMBER);
+    tracked(14, CONTENT_Y + 16, "TAP RUN TO SWEEP HOST", COL_AMBER, 1, 36);
     drawNav();
     return;
   }
 
+  char subtitle[64];
+  snprintf(subtitle, sizeof(subtitle), "%u PASS  %u WARN  %u FAIL  %u SKIP",
+           static_cast<unsigned>(diagnostics.passed),
+           static_cast<unsigned>(diagnostics.warned),
+           static_cast<unsigned>(diagnostics.failed),
+           static_cast<unsigned>(diagnostics.skipped));
+  drawSubtitle(subtitle, COL_PALE);
+
+  // The verdict, as a solid bar: score on the left, verdict knocked out right.
+  uint16_t verdictColour = diagnostics.failed > 0   ? COL_RED
+                           : diagnostics.warned > 0 ? COL_AMBER
+                                                    : COL_GREEN;
+  char verdict[40];
+  snprintf(verdict, sizeof(verdict), "SCORE %d", diagnostics.score);
+  slab(4, CONTENT_Y, SCREEN_W - 8, 12, nullptr, verdictColour);
+  tracked(8, CONTENT_Y + 2, verdict, COL_BLACK, 1, 14);
+  char upper[12];
+  snprintf(upper, sizeof(upper), "%s", diagnostics.verdict);
+  for (char* p = upper; *p != '\0'; ++p) {
+    if (*p >= 'a' && *p <= 'z') *p = static_cast<char>(*p - 'a' + 'A');
+  }
+  tracked(SCREEN_W - 12 - trackedWidth(upper), CONTENT_Y + 2, upper, COL_BLACK, 1, 8);
+
   int indices[MAX_CHECKS];
   int available = visibleChecks(diagnostics, indices);
-  constexpr int CHECK_ROW_H = 28;
-  int rows = (NAV_Y - 8 - (HEADER_H + 6)) / CHECK_ROW_H;
+  int top = uiListTop();
+  int rows = uiRowsPerPage(CHECK_ROW_H);
   if (available == 0) {
-    printClipped(8, 44, "Nothing to worry about in this sweep.", 52, COL_GREEN);
+    tracked(14, top + 12, "NOTHING TO WORRY ABOUT", COL_GREEN, 1, 36);
     drawNav();
     return;
   }
@@ -454,98 +703,102 @@ void renderDiagnostics() {
     int item = scrollOffset + row;
     if (item >= available) break;
     const Check& entry = diagnostics.items[indices[item]];
-    int y = HEADER_H + 6 + row * CHECK_ROW_H;
+    int y = top + row * CHECK_ROW_H;
     uint16_t colour = checkStatusColour(entry.status);
-    lcd.drawRoundRect(4, y, 30, 11, 2, colour);
-    printClipped(7, y + 2, checkStatusLabel(entry.status), 8, colour);
-    printClipped(40, y + 2, entry.title, 46, COL_PALE);
-    printClipped(40, y + 14, entry.detail, 46, COL_MUTED);
+    slab(4, y, 38, 11, checkStatusLabel(entry.status), colour);
+    printClipped(48, y + 2, entry.title, 44, COL_PALE);
+    printClipped(48, y + 12, entry.detail, 44, COL_MUTED);
+    lcd.drawFastHLine(4, y + CHECK_ROW_H - 3, SCREEN_W - 8, shade(COL_MAGENTA, 1, 4));
   }
-  char footer[56];
-  snprintf(footer, sizeof(footer), "%d-%d of %d%s", scrollOffset + 1,
-           min(scrollOffset + rows, available), available, problemsOnly ? " (problems)" : "");
-  printClipped(6, 208, footer, 40, COL_MUTED);
+  drawPageCounter(scrollOffset + 1, min(scrollOffset + rows, available), available,
+                  problemsOnly ? " ISS" : nullptr);
   drawNav();
 }
 
 // --------------------------------------------------------------------- self
 
+// A section heading inside a dense readout: a thin slab, label knocked out.
+int sectionSlab(int y, const char* label, uint16_t colour) {
+  slab(4, y, SCREEN_W - 8, 10, nullptr, colour);
+  tracked(7, y + 1, label, COL_BLACK, 1, 20);
+  return y + 12;
+}
+
 void renderSelf() {
   refreshSelfReport();
   char subtitle[72];
-  snprintf(subtitle, sizeof(subtitle), "%s rev%u  %u cores  %u MHz", selfReport.chip,
-           static_cast<unsigned>(selfReport.revision), static_cast<unsigned>(selfReport.cores),
+  snprintf(subtitle, sizeof(subtitle), "%s REV%u / %u CORES / %u MHZ", selfReport.chip,
+           static_cast<unsigned>(selfReport.revision),
+           static_cast<unsigned>(selfReport.cores),
            static_cast<unsigned>(selfReport.cpuMHz));
-  drawHeader("THIS CYD", subtitle);
+  drawHeader("THIS DISPLAY");
+  drawSubtitle(subtitle, COL_PALE);
 
-  int y = HEADER_H + 5;
   char line[80];
   char a[12];
   char b[12];
+  char c[12];
+  int y = CONTENT_Y;
 
+  y = sectionSlab(y, "SILICON", COL_BLUE);
   formatBytes(a, sizeof(a), static_cast<float>(selfReport.flashBytes));
   formatBytes(b, sizeof(b), static_cast<float>(selfReport.psramBytes));
-  snprintf(line, sizeof(line), "FLASH %s   PSRAM %s", a, selfReport.psramBytes ? b : "none");
-  printClipped(8, y, line, 52, COL_PALE);
-  y += 11;
+  snprintf(line, sizeof(line), "FLASH %s   PSRAM %s", a,
+           selfReport.psramBytes ? b : "none");
+  printClipped(7, y, line, 52, COL_PALE);
+  y += 10;
+  snprintf(line, sizeof(line), "MAC %s   SDK %s", selfReport.mac, selfReport.sdk);
+  printClipped(7, y, line, 52, COL_MUTED);
+  y += 10;
+  snprintf(line, sizeof(line), "LAST RESET %s", selfReport.resetReason);
+  printClipped(7, y, line, 52, COL_MUTED);
+  y += 12;
 
+  y = sectionSlab(y, "MEMORY", COL_BLUE);
   formatBytes(a, sizeof(a), static_cast<float>(selfReport.heapFree));
   formatBytes(b, sizeof(b), static_cast<float>(selfReport.heapTotal));
-  char c[12];
   formatBytes(c, sizeof(c), static_cast<float>(selfReport.heapLargestBlock));
-  snprintf(line, sizeof(line), "HEAP %s free of %s, block %s", a, b, c);
-  printClipped(8, y, line, 52, selfReport.heapFree < 40000 ? COL_AMBER : COL_PALE);
-  y += 11;
-
+  snprintf(line, sizeof(line), "HEAP %s of %s, block %s", a, b, c);
+  printClipped(7, y, line, 52, selfReport.heapFree < 40000 ? COL_AMBER : COL_PALE);
+  y += 10;
   formatBytes(a, sizeof(a), static_cast<float>(selfReport.sketchUsed));
   formatBytes(b, sizeof(b), static_cast<float>(selfReport.sketchFree));
   snprintf(line, sizeof(line), "SKETCH %s used, %s free", a, b);
-  printClipped(8, y, line, 52, COL_PALE);
-  y += 11;
+  printClipped(7, y, line, 52, COL_PALE);
+  y += 12;
 
-  snprintf(line, sizeof(line), "MAC %s   SDK %s", selfReport.mac, selfReport.sdk);
-  printClipped(8, y, line, 52, COL_MUTED);
-  y += 11;
-
-  snprintf(line, sizeof(line), "LAST RESET  %s", selfReport.resetReason);
-  printClipped(8, y, line, 52, COL_MUTED);
-  y += 13;
-
+  y = sectionSlab(y, "STORAGE / LINK", COL_BLUE);
   if (selfReport.sdPresent) {
     formatBytes(a, sizeof(a), static_cast<float>(selfReport.sdBytes));
     formatBytes(b, sizeof(b), static_cast<float>(selfReport.sdUsedBytes));
-    snprintf(line, sizeof(line), "microSD %s card %s, %s used", selfReport.sdType, a, b);
-    printClipped(8, y, line, 52, COL_GREEN);
+    snprintf(line, sizeof(line), "SD %s card %s, %s used", selfReport.sdType, a, b);
+    printClipped(7, y, line, 52, COL_GREEN);
   } else {
-    printClipped(8, y, "microSD  not present - logging disabled", 52, COL_AMBER);
+    printClipped(7, y, "SD  not present - logging disabled", 52, COL_AMBER);
   }
-  y += 13;
-
-  snprintf(line, sizeof(line), "LINK  %s  v%u  %lu snapshots", linkLabel(),
-           static_cast<unsigned>(hostLink.protocolVersion), static_cast<unsigned long>(hostLink.snapshots));
-  printClipped(8, y, line, 52, linkColour());
-  y += 11;
+  y += 10;
   formatBytes(a, sizeof(a), static_cast<float>(hostLink.bytes));
-  snprintf(line, sizeof(line), "      %lu lines, %lu bad, %s received",
-           static_cast<unsigned long>(hostLink.lines), static_cast<unsigned long>(hostLink.parseErrors), a);
-  printClipped(8, y, line, 52, COL_MUTED);
-  y += 13;
+  snprintf(line, sizeof(line), "%s v%u  %lu snap  %lu bad  %s", linkLabel(),
+           static_cast<unsigned>(hostLink.protocolVersion),
+           static_cast<unsigned long>(hostLink.snapshots),
+           static_cast<unsigned long>(hostLink.parseErrors), a);
+  printClipped(7, y, line, 52, linkColour());
+  y += 12;
 
+  y = sectionSlab(y, "I2C BUS", COL_BLUE);
   if (!selfReport.i2cScanned) {
-    snprintf(line, sizeof(line), "I2C  tap SCAN to probe GPIO%d/%d", PIN_I2C_SDA, PIN_I2C_SCL);
-    printClipped(8, y, line, 52, COL_CYAN);
+    snprintf(line, sizeof(line), "TAP SCAN TO PROBE GPIO%d/%d", PIN_I2C_SDA,
+             PIN_I2C_SCL);
+    printClipped(7, y, line, 52, COL_CYAN);
   } else if (selfReport.i2cCount == 0) {
-    snprintf(line, sizeof(line), "I2C  nothing answered on GPIO%d/%d", PIN_I2C_SDA, PIN_I2C_SCL);
-    printClipped(8, y, line, 52, COL_MUTED);
+    snprintf(line, sizeof(line), "nothing answered on GPIO%d/%d", PIN_I2C_SDA,
+             PIN_I2C_SCL);
+    printClipped(7, y, line, 52, COL_MUTED);
   } else {
-    snprintf(line, sizeof(line), "I2C  %u device(s) on GPIO%d/%d",
-             static_cast<unsigned>(selfReport.i2cCount), PIN_I2C_SDA, PIN_I2C_SCL);
-    printClipped(8, y, line, 52, COL_GREEN);
-    y += 11;
-    for (int i = 0; i < selfReport.i2cCount && i < 3; ++i) {
-      snprintf(line, sizeof(line), "     0x%02X  %s", selfReport.i2c[i].address,
+    for (int i = 0; i < selfReport.i2cCount && i < 3 && y < CONTENT_BOTTOM - 8; ++i) {
+      snprintf(line, sizeof(line), "0x%02X  %s", selfReport.i2c[i].address,
                selfReport.i2c[i].guess);
-      printClipped(8, y, line, 52, COL_PALE);
+      printClipped(7, y, line, 52, COL_PALE);
       y += 10;
     }
   }
@@ -555,14 +808,18 @@ void renderSelf() {
 // ------------------------------------------------------------------ history
 
 void renderHistory() {
-  drawHeader("SESSIONS", sdReady ? "tap a capture to replay it" : "no microSD card");
+  drawHeader("SESSIONS");
+  drawSubtitle(sdReady ? "TAP A CAPTURE TO REPLAY IT" : "NO MICROSD CARD",
+               sdReady ? COL_PALE : COL_AMBER);
   if (!sdReady) {
-    printClipped(8, 44, "Insert a FAT32 microSD card to retain sessions.", 52, COL_AMBER);
+    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, COL_AMBER);
+    tracked(14, CONTENT_Y + 16, "INSERT A FAT32 CARD", COL_AMBER, 1, 36);
     drawNav();
     return;
   }
   if (sessionCount == 0) {
-    printClipped(8, 44, "No saved sessions yet.", 52, COL_PALE);
+    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, COL_BLUE);
+    tracked(14, CONTENT_Y + 16, "NO SAVED SESSIONS YET", COL_PALE, 1, 36);
     drawNav();
     return;
   }
@@ -570,64 +827,76 @@ void renderHistory() {
   for (int row = 0; row < rows; ++row) {
     int item = scrollOffset + row;
     if (item >= sessionCount) break;
-    int y = HEADER_H + 6 + row * ROW_H;
-    lcd.drawRoundRect(4, y, SCREEN_W - 8, ROW_H - 4, 3, COL_GRID);
-    printClipped(10, y + 6, sessionFiles[item], 50, COL_PALE);
+    drawListRow(CONTENT_Y + row * ROW_H, ROW_H, COL_BLUE, sessionFiles[item], nullptr,
+                COL_PALE, false);
   }
-  char footer[40];
-  snprintf(footer, sizeof(footer), "%d-%d of %d", scrollOffset + 1,
-           min(scrollOffset + rows, sessionCount), sessionCount);
-  printClipped(6, 208, footer, 30, COL_MUTED);
+  drawPageCounter(scrollOffset + 1, min(scrollOffset + rows, sessionCount),
+                  sessionCount, nullptr);
   drawNav();
 }
 
 // --------------------------------------------------------------------- menu
 
 const char* kMenuRows[] = {
-    "RESCAN CONNECTED DEVICES",
-    "RUN FULL DIAGNOSTIC",
-    "SESSION HISTORY",
-    "WI-FI AND RESEARCH",
-    "RECENT DEVICE CHANGES",
-    "RETURN TO LIVE HOST",
+    "RESCAN DEVICES", "RUN DIAGNOSTIC",  "SESSION HISTORY",
+    "WI-FI / RESEARCH", "DEVICE CHANGES", "RETURN TO LIVE",
 };
+const char* kMenuCodes[] = {"DEV", "DGN", "LOG", "COM", "EVT", "SYS"};
 constexpr int MENU_ROWS = sizeof(kMenuRows) / sizeof(kMenuRows[0]);
 
+// The menu is six solid blocks of colour. Of everything on the panel this is
+// the most direct quotation of the film's consoles -- and it also happens to
+// be the largest, most forgiving touch target the screen can offer.
 void renderMenu() {
-  drawHeader("MENU", "ask the host for a fresh scan");
+  drawHeader("COMMAND");
+  drawSubtitle("ASK THE HOST FOR A FRESH SCAN", COL_PALE);
   for (int row = 0; row < MENU_ROWS; ++row) {
-    int y = HEADER_H + 6 + row * ROW_H;
+    int y = CONTENT_Y + row * ROW_H;
     bool enabled = true;
     if (row == 5) enabled = reviewingHistory;
-    if (row <= 1) enabled = hostLink.state == LinkState::LIVE || hostLink.state == LinkState::STALE;
-    lcd.drawRoundRect(4, y, SCREEN_W - 8, ROW_H - 4, 3, enabled ? COL_GRID : COL_DIM);
-    printClipped(12, y + 6, kMenuRows[row], 50, enabled ? COL_PALE : COL_DIM);
+    if (row <= 1)
+      enabled = hostLink.state == LinkState::LIVE || hostLink.state == LinkState::STALE;
+    if (enabled) {
+      slabCoded(4, y, SCREEN_W - 8, ROW_H - 4, kMenuRows[row], kMenuCodes[row],
+                COL_GREEN);
+    } else {
+      // Disabled rows are drawn, not hidden: the operator should see that the
+      // command exists and know why it is unavailable.
+      lcd.fillRect(4, y, SCREEN_W - 8, ROW_H - 4, COL_DIM);
+      int top = y + (ROW_H - 4 - CHAR_H) / 2;
+      tracked(7, top, kMenuRows[row], COL_GRID, 1, 30);
+      tracked(SCREEN_W - 11 - trackedWidth(kMenuCodes[row]), top, kMenuCodes[row],
+              COL_GRID, 1, 4);
+    }
   }
-  // Recent hotplug notices, newest first, under the menu.
   if (eventCount > 0) {
     const DeviceEvent& latest = events[eventCount - 1];
     char line[64];
-    snprintf(line, sizeof(line), "last change: %s %s", latest.attached ? "+" : "-", latest.name);
-    printClipped(6, 206, line, 52, latest.attached ? COL_GREEN : COL_AMBER);
+    snprintf(line, sizeof(line), "LAST CHANGE  %s %s", latest.attached ? "+" : "-",
+             latest.name);
+    printClipped(5, CONTENT_Y + MENU_ROWS * ROW_H + 6, line, 52,
+                 latest.attached ? COL_GREEN : COL_AMBER);
   }
   drawNav();
 }
 
 void renderEvents() {
-  drawHeader("DEVICE CHANGES", "attach and detach notices");
+  drawHeader("DEVICE CHANGES");
+  drawSubtitle("ATTACH AND DETACH NOTICES", COL_PALE);
   if (eventCount == 0) {
-    printClipped(8, 44, "Nothing has been plugged or unplugged yet.", 52, COL_PALE);
+    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, COL_GREEN);
+    tracked(14, CONTENT_Y + 16, "NOTHING HAS CHANGED YET", COL_PALE, 1, 36);
     drawNav();
     return;
   }
   for (int i = 0; i < eventCount; ++i) {
     const DeviceEvent& entry = events[eventCount - 1 - i];
-    int y = HEADER_H + 6 + i * 20;
-    if (y > NAV_Y - 24) break;
-    char line[72];
-    snprintf(line, sizeof(line), "%s %s", entry.attached ? "+" : "-", entry.name);
-    printClipped(8, y, line, 52, entry.attached ? COL_GREEN : COL_AMBER);
-    printClipped(20, y + 9, entry.group, 40, COL_MUTED);
+    int y = CONTENT_Y + i * 21;
+    if (y > CONTENT_BOTTOM - 20) break;
+    uint16_t colour = entry.attached ? COL_GREEN : COL_AMBER;
+    slab(4, y, 18, 11, entry.attached ? "+" : "-", colour);
+    printClipped(28, y + 2, entry.name, 48, COL_PALE);
+    printClipped(28, y + 11, entry.group, 48, COL_MUTED);
   }
   drawNav();
 }
@@ -635,35 +904,37 @@ void renderEvents() {
 // ----------------------------------------------------------------- settings
 
 void renderSettings() {
-  drawHeader("WI-FI & RESEARCH", "credentials never leave this device");
-  int y = HEADER_H + 10;
+  drawHeader("WI-FI / RESEARCH");
+  drawSubtitle("CREDENTIALS NEVER LEAVE THIS DEVICE", COL_PALE);
   char line[72];
-  if (portalRunning()) {
-    printClipped(8, y, "SETUP AP: CYD-INSPECTOR", 52, COL_AMBER);
-    y += 12;
-    printClipped(8, y, "Open http://192.168.4.1 on your phone", 52, COL_PALE);
-  } else if (WiFi.status() == WL_CONNECTED) {
-    snprintf(line, sizeof(line), "WI-FI: %s", WiFi.SSID().c_str());
-    printClipped(8, y, line, 52, COL_GREEN);
-    y += 12;
-    snprintf(line, sizeof(line), "IP: %s", WiFi.localIP().toString().c_str());
-    printClipped(8, y, line, 52, COL_PALE);
-  } else {
-    printClipped(8, y, "WI-FI: offline - logging still active", 52, COL_PALE);
-  }
-  y += 18;
+  int y = CONTENT_Y;
 
-  const HostInfo& host = displayed().host;
-  snprintf(line, sizeof(line), "HOST MODEL: %s", host.model[0] ? host.model : "not supplied");
-  printClipped(8, y, line, 52, COL_PALE);
-  y += 14;
-  printClipped(8, y, "LATEST RESEARCH:", 52, COL_AMBER);
+  y = sectionSlab(y, "NETWORK", COL_CYAN);
+  if (portalRunning()) {
+    printClipped(7, y, "SETUP AP: CYD-INSPECTOR", 52, COL_AMBER);
+    y += 10;
+    printClipped(7, y, "Open http://192.168.4.1 on your phone", 52, COL_PALE);
+  } else if (WiFi.status() == WL_CONNECTED) {
+    snprintf(line, sizeof(line), "%s", WiFi.SSID().c_str());
+    printClipped(7, y, line, 52, COL_GREEN);
+    y += 10;
+    snprintf(line, sizeof(line), "IP %s", WiFi.localIP().toString().c_str());
+    printClipped(7, y, line, 52, COL_PALE);
+  } else {
+    printClipped(7, y, "offline - logging still active", 52, COL_PALE);
+  }
   y += 12;
 
+  const HostInfo& host = displayed().host;
+  y = sectionSlab(y, "HOST MODEL", COL_CYAN);
+  printClipped(7, y, host.model[0] ? host.model : "not supplied", 52, COL_PALE);
+  y += 12;
+
+  y = sectionSlab(y, "LATEST RESEARCH", COL_CYAN);
   // Wrap the lookup text at word boundaries across the remaining lines.
   const char* text = researchText();
   int limit = 52;
-  while (*text != '\0' && y < NAV_Y - 14) {
+  while (*text != '\0' && y < CONTENT_BOTTOM - 8) {
     int length = static_cast<int>(strlen(text));
     int take = length < limit ? length : limit;
     if (take == limit) {
@@ -672,13 +943,15 @@ void renderSettings() {
       if (cut > 16) take = cut;
     }
     char chunk[56];
-    int copy = take < static_cast<int>(sizeof(chunk)) - 1 ? take : static_cast<int>(sizeof(chunk)) - 1;
+    int copy = take < static_cast<int>(sizeof(chunk)) - 1
+                   ? take
+                   : static_cast<int>(sizeof(chunk)) - 1;
     memcpy(chunk, text, copy);
     chunk[copy] = '\0';
-    printClipped(8, y, chunk, limit, COL_PALE);
+    printClipped(7, y, chunk, limit, COL_PALE);
     text += take;
     while (*text == ' ') ++text;
-    y += 11;
+    y += 10;
   }
   drawNav();
 }
@@ -697,55 +970,51 @@ int uiNavLabels(const char* labels[4], uint16_t colours[4]) {
   colours[0] = colours[1] = colours[2] = colours[3] = COL_PALE;
   switch (view) {
     case View::DASHBOARD:
-      labels[0] = "DEVICES"; colours[0] = COL_CYAN;
-      labels[1] = "DIAG";    colours[1] = COL_AMBER;
-      labels[2] = "SELF";    colours[2] = COL_PALE;
-      labels[3] = "MENU";    colours[3] = COL_GREEN;
+      labels[0] = "DEV";  colours[0] = COL_CYAN;
+      labels[1] = "DGN";  colours[1] = COL_MAGENTA;
+      labels[2] = "CYD";  colours[2] = COL_BLUE;
+      labels[3] = "CMD";  colours[3] = COL_GREEN;
       return 4;
     case View::DETAIL:
-      labels[0] = "BACK"; colours[0] = COL_CYAN;
+      labels[0] = "BACK"; colours[0] = COL_AMBER;
       labels[1] = "PREV";
       labels[2] = "NEXT";
       if (reviewingHistory) { labels[3] = "LIVE"; colours[3] = COL_GREEN; }
       return 4;
     case View::DEVICE_GROUPS_VIEW:
-      labels[0] = "BACK"; colours[0] = COL_CYAN;
-      labels[1] = "UP";
-      labels[2] = "DOWN";
-      labels[3] = "RESCAN"; colours[3] = COL_AMBER;
-      return 4;
     case View::DEVICE_LIST:
-      labels[0] = "BACK"; colours[0] = COL_CYAN;
+      labels[0] = "BACK";   colours[0] = COL_CYAN;
       labels[1] = "UP";
       labels[2] = "DOWN";
       labels[3] = "RESCAN"; colours[3] = COL_AMBER;
       return 4;
     case View::DIAGNOSTICS:
-      labels[0] = "BACK"; colours[0] = COL_CYAN;
+      labels[0] = "BACK"; colours[0] = COL_MAGENTA;
       labels[1] = "UP";
       labels[2] = "DOWN";
-      labels[3] = problemsOnly ? "ALL" : "ISSUES"; colours[3] = COL_AMBER;
+      labels[3] = problemsOnly ? "ALL" : "ISSUES";
+      colours[3] = COL_AMBER;
       return 4;
     case View::SELF:
-      labels[0] = "BACK"; colours[0] = COL_CYAN;
-      labels[1] = "I2C SCAN"; colours[1] = COL_AMBER;
-      labels[2] = "REFRESH";
-      labels[3] = "RUN DIAG"; colours[3] = COL_GREEN;
+      labels[0] = "BACK"; colours[0] = COL_BLUE;
+      labels[1] = "SCAN"; colours[1] = COL_AMBER;
+      labels[2] = "RFRSH";
+      labels[3] = "DIAG"; colours[3] = COL_GREEN;
       return 4;
     case View::HISTORY:
-      labels[0] = "BACK"; colours[0] = COL_CYAN;
+      labels[0] = "BACK"; colours[0] = COL_BLUE;
       labels[1] = "UP";
       labels[2] = "DOWN";
       if (reviewingHistory) { labels[3] = "LIVE"; colours[3] = COL_GREEN; }
       return 4;
     case View::MENU:
     case View::EVENTS:
-      labels[0] = "BACK"; colours[0] = COL_CYAN;
+      labels[0] = "BACK"; colours[0] = COL_GREEN;
       return 4;
     case View::SETTINGS:
       labels[0] = "BACK"; colours[0] = COL_CYAN;
       labels[1] = "WI-FI"; colours[1] = COL_AMBER;
-      labels[2] = "RESEARCH"; colours[2] = COL_CYAN;
+      labels[2] = "LOOKUP"; colours[2] = COL_CYAN;
       return 4;
     default:
       return 0;
@@ -778,19 +1047,25 @@ void uiRefreshValues() {
   lcd.endWrite();
 }
 
+// The boot screen sets the type for everything that follows: a black field, a
+// tracked title, one solid bar of orange, and a segmented progress meter.
 void uiBoot(const char* phase, int percent) {
   lcd.startWrite();
   lcd.fillScreen(COL_BLACK);
-  printClipped(26, 60, "SYSTEM INSPECTOR", 40, COL_GREEN, 2);
-  printClipped(26, 84, "host and peripheral diagnostics", 48, COL_MUTED);
-  printClipped(26, 108, phase, 48, COL_PALE);
-  lcd.drawRoundRect(26, 130, 268, 14, 4, COL_PALE);
-  int width = (percent < 0 ? 0 : percent > 100 ? 100 : percent) * 262 / 100;
-  lcd.fillRoundRect(29, 133, width, 8, 3, COL_GREEN);
+  slab(0, 44, SCREEN_W, 22, nullptr, COL_AMBER);
+  tracked(14, 51, "SYSTEM INSPECTOR", COL_BLACK, 1, 20);
+  tracked(14, 76, "HOST AND PERIPHERAL DIAGNOSTICS", COL_MUTED, 1, 36);
+
+  brackets(14, 100, SCREEN_W - 28, 46, shade(COL_AMBER, 3, 5), 8);
+  tracked(22, 110, phase, COL_PALE, 1, 34);
+  int clamped = percent < 0 ? 0 : percent > 100 ? 100 : percent;
+  segments(22, 124, SCREEN_W - 44, 12, clamped / 100.0f, COL_AMBER, 20);
+
   char line[48];
-  snprintf(line, sizeof(line), "%s rev%u  %u MHz", selfReport.chip,
-           static_cast<unsigned>(selfReport.revision), static_cast<unsigned>(selfReport.cpuMHz));
-  printClipped(26, 156, line, 48, COL_MUTED);
+  snprintf(line, sizeof(line), "%s REV%u / %u MHZ", selfReport.chip,
+           static_cast<unsigned>(selfReport.revision),
+           static_cast<unsigned>(selfReport.cpuMHz));
+  tracked(14, 162, line, COL_GRID, 1, 36);
   lcd.endWrite();
 }
 
@@ -798,7 +1073,7 @@ int uiNavHit(int x, int y) {
   if (y < NAV_Y - 4 || y > NAV_Y + NAV_H + 2) return -1;
   for (int i = 0; i < NAV_COUNT; ++i) {
     int left = navX(i);
-    if (x >= left - 2 && x <= left + NAV_W + 2) return i;
+    if (x >= left - 1 && x <= left + NAV_W + 1) return i;
   }
   return -1;
 }
@@ -819,9 +1094,15 @@ int uiTileHit(int x, int y) {
   return -1;
 }
 
+int uiListTop() {
+  // The diagnostics screen spends its first band on the verdict bar.
+  if (view == View::DIAGNOSTICS) return CONTENT_Y + 16;
+  return CONTENT_Y;
+}
+
 int uiRowsPerPage(int rowHeight) {
   if (rowHeight <= 0) return 0;
-  return (NAV_Y - 8 - (HEADER_H + 6)) / rowHeight;
+  return (CONTENT_BOTTOM - uiListTop()) / rowHeight;
 }
 
 void uiScroll(int delta, int itemCount, int rowHeight) {

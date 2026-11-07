@@ -10,3 +10,5 @@ __pycache__/
 
 # Local archives
 CYD-System-Inspector.zip
+
+dist/
