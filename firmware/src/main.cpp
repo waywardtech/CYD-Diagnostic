@@ -1,0 +1,350 @@
+// CYD System Inspector - firmware
+//
+// A USB-powered front panel for computers that have no screen of their own.
+// The host runs a small read-only agent; this firmware renders its telemetry,
+// its device inventory and its diagnostic sweep, logs every record to microSD,
+// and identifies its own hardware and anything wired to its I2C header.
+//
+// Boards: ESP32-2432S028R (micro-USB, ILI9341). See config.h for the pinout.
+
+#include <Arduino.h>
+
+#include "config.h"
+#include "display.h"
+#include "model.h"
+#include "protocol.h"
+#include "selftest.h"
+#include "state.h"
+#include "storage.h"
+#include "ui.h"
+#include "wifi_portal.h"
+
+CYDDisplay lcd;
+
+namespace {
+
+char lineBuffer[SERIAL_LINE_MAX];
+size_t lineLength = 0;
+bool lineOverflow = false;
+
+uint32_t lastTouchAt = 0;
+uint32_t lastValueRefresh = 0;
+uint32_t lastHelloRequest = 0;
+uint32_t lastFlushAt = 0;
+constexpr int DEVICE_ROW_H = 28;
+constexpr int CHECK_ROW_H = 28;
+
+// How many rows the current list view draws, used for hit testing and paging.
+int currentListCount() {
+  const Context& context = displayed();
+  switch (view) {
+    case View::DEVICE_GROUPS_VIEW: return populatedGroupCount(context);
+    case View::DEVICE_LIST:
+      if (selectedGroup < 0 || selectedGroup >= DEVICE_GROUPS) return 0;
+      return context.groups[selectedGroup].count;
+    case View::DIAGNOSTICS: {
+      const Diagnostics& diagnostics = context.diagnostics;
+      if (!uiProblemFilter()) return diagnostics.count;
+      int count = 0;
+      for (int i = 0; i < diagnostics.count; ++i) {
+        CheckStatus status = diagnostics.items[i].status;
+        if (status == CheckStatus::WARN || status == CheckStatus::FAIL) ++count;
+      }
+      return count;
+    }
+    case View::HISTORY: return sessionCount;
+    default: return 0;
+  }
+}
+
+int currentRowHeight() {
+  switch (view) {
+    case View::DEVICE_LIST: return DEVICE_ROW_H;
+    case View::DIAGNOSTICS: return CHECK_ROW_H;
+    default: return ROW_H;
+  }
+}
+
+// Maps a visible row in the groups list back to a Context::groups index.
+int nthPopulatedGroup(const Context& context, int ordinal) {
+  int seen = 0;
+  for (int i = 0; i < DEVICE_GROUPS; ++i) {
+    if (context.groups[i].count == 0) continue;
+    if (seen == ordinal) return i;
+    ++seen;
+  }
+  return -1;
+}
+
+void goTo(View next) {
+  view = next;
+  uiResetScroll();
+  uiRender();
+}
+
+void returnToLive() {
+  reviewingHistory = false;
+  releaseViewed();  // hand the replay buffer back to the heap
+  goTo(View::DASHBOARD);
+}
+
+void handleDashboardTouch(int x, int y) {
+  int tile = uiTileHit(x, y);
+  if (tile >= 0) {
+    selectedMetric = uiTileMetric(tile);
+    goTo(View::DETAIL);
+    return;
+  }
+  int nav = uiNavHit(x, y);
+  switch (nav) {
+    case 0: goTo(View::DEVICE_GROUPS_VIEW); break;
+    case 1: goTo(View::DIAGNOSTICS); break;
+    case 2: goTo(View::SELF); break;
+    case 3: goTo(View::MENU); break;
+    default: break;
+  }
+}
+
+void handleDetailTouch(int x, int y) {
+  int nav = uiNavHit(x, y);
+  if (nav < 0) return;
+  constexpr int count = static_cast<int>(Metric::COUNT);
+  int index = static_cast<int>(selectedMetric);
+  switch (nav) {
+    case 0: goTo(View::DASHBOARD); break;
+    case 1:
+      selectedMetric = static_cast<Metric>((index + count - 1) % count);
+      uiRender();
+      break;
+    case 2:
+      selectedMetric = static_cast<Metric>((index + 1) % count);
+      uiRender();
+      break;
+    case 3:
+      if (reviewingHistory) returnToLive();
+      break;
+    default: break;
+  }
+}
+
+void handleListNav(int nav) {
+  switch (nav) {
+    case 1: uiScroll(-1, currentListCount(), currentRowHeight()); uiRender(); break;
+    case 2: uiScroll(1, currentListCount(), currentRowHeight()); uiRender(); break;
+    default: break;
+  }
+}
+
+void handleDeviceGroupsTouch(int x, int y) {
+  int nav = uiNavHit(x, y);
+  if (nav == 0) { goTo(View::DASHBOARD); return; }
+  if (nav == 3) { requestInventory(); return; }
+  if (nav > 0) { handleListNav(nav); return; }
+  int rows = uiRowsPerPage(ROW_H);
+  int row = uiRowHit(y, HEADER_H + 6, ROW_H, rows);
+  if (row < 0) return;
+  // uiRowHit is page-relative, so add the scroll position back in.
+  int group = nthPopulatedGroup(displayed(), row + uiFirstVisibleRow());
+  if (group < 0) return;
+  selectedGroup = group;
+  goTo(View::DEVICE_LIST);
+}
+
+void handleDeviceListTouch(int x, int y) {
+  int nav = uiNavHit(x, y);
+  if (nav == 0) { goTo(View::DEVICE_GROUPS_VIEW); return; }
+  if (nav == 3) { requestInventory(); return; }
+  handleListNav(nav);
+}
+
+void handleDiagnosticsTouch(int x, int y) {
+  int nav = uiNavHit(x, y);
+  if (nav == 0) { goTo(View::DASHBOARD); return; }
+  if (nav == 3) { uiToggleProblemFilter(); uiRender(); return; }
+  handleListNav(nav);
+}
+
+void handleSelfTouch(int x, int y) {
+  int nav = uiNavHit(x, y);
+  switch (nav) {
+    case 0: goTo(View::DASHBOARD); break;
+    case 1: scanI2C(); uiRender(); break;
+    case 2: refreshSelfReport(); uiRender(); break;
+    case 3: requestDiagnostics(); break;
+    default: break;
+  }
+}
+
+void handleHistoryTouch(int x, int y) {
+  int nav = uiNavHit(x, y);
+  if (nav == 0) { goTo(View::DASHBOARD); return; }
+  if (nav == 3) { if (reviewingHistory) returnToLive(); return; }
+  if (nav > 0) { handleListNav(nav); return; }
+  int rows = uiRowsPerPage(ROW_H);
+  int row = uiRowHit(y, HEADER_H + 6, ROW_H, rows);
+  if (row < 0) return;
+  int index = row + uiFirstVisibleRow();
+  if (index < 0 || index >= sessionCount) return;
+  if (storageLoadSession(sessionFiles[index])) {
+    reviewingHistory = true;
+    goTo(View::DASHBOARD);
+  }
+}
+
+void handleMenuTouch(int x, int y) {
+  if (uiNavHit(x, y) == 0) { goTo(View::DASHBOARD); return; }
+  int row = uiRowHit(y, HEADER_H + 6, ROW_H, 6);
+  switch (row) {
+    case 0: requestInventory(); goTo(View::DEVICE_GROUPS_VIEW); break;
+    case 1: requestDiagnostics(); goTo(View::DIAGNOSTICS); break;
+    case 2: storageListSessions(); goTo(View::HISTORY); break;
+    case 3: goTo(View::SETTINGS); break;
+    case 4: goTo(View::EVENTS); break;
+    case 5: if (reviewingHistory) returnToLive(); break;
+    default: break;
+  }
+}
+
+void handleSettingsTouch(int x, int y) {
+  int nav = uiNavHit(x, y);
+  switch (nav) {
+    case 0: goTo(View::MENU); break;
+    case 1: if (!portalRunning()) startPortal(); uiRender(); break;
+    case 2: runResearch(displayed().host); uiRender(); break;
+    default: break;
+  }
+}
+
+void handleTouch() {
+  if (millis() - lastTouchAt < TOUCH_DEBOUNCE_MS) return;
+  uint16_t rawX = 0;
+  uint16_t rawY = 0;
+  if (!lcd.getTouch(&rawX, &rawY)) return;
+  lastTouchAt = millis();
+  int x = static_cast<int>(rawX);
+  int y = static_cast<int>(rawY);
+
+  switch (view) {
+    case View::DASHBOARD: handleDashboardTouch(x, y); break;
+    case View::DETAIL: handleDetailTouch(x, y); break;
+    case View::DEVICE_GROUPS_VIEW: handleDeviceGroupsTouch(x, y); break;
+    case View::DEVICE_LIST: handleDeviceListTouch(x, y); break;
+    case View::DIAGNOSTICS: handleDiagnosticsTouch(x, y); break;
+    case View::SELF: handleSelfTouch(x, y); break;
+    case View::HISTORY: handleHistoryTouch(x, y); break;
+    case View::MENU: handleMenuTouch(x, y); break;
+    case View::EVENTS: if (uiNavHit(x, y) == 0) goTo(View::MENU); break;
+    case View::SETTINGS: handleSettingsTouch(x, y); break;
+    default: break;
+  }
+}
+
+// A record arriving from the host is logged verbatim and then applied.
+void consumeLine(const char* line) {
+  ++hostLink.lines;
+  RecordKind kind = handleLine(line, live, true);
+  if (kind == RecordKind::NONE) return;
+
+  if (kind == RecordKind::HELLO) {
+    // handleLine() has already cleared the stale context for us.
+    storageOpenSession(live.host.id);
+    queueResearch(live.host);
+    if (view == View::BOOT) {
+      reviewingHistory = false;
+      goTo(View::DASHBOARD);
+    }
+  }
+  storageAppend(line);
+
+  if (kind == RecordKind::EVENT && view == View::EVENTS) uiRender();
+  if ((kind == RecordKind::INVENTORY && (view == View::DEVICE_GROUPS_VIEW || view == View::DEVICE_LIST)) ||
+      (kind == RecordKind::DIAGNOSTIC && view == View::DIAGNOSTICS)) {
+    uiRender();
+  }
+}
+
+void pumpSerial() {
+  while (Serial.available() > 0) {
+    int value = Serial.read();
+    if (value < 0) break;
+    ++hostLink.bytes;
+    char c = static_cast<char>(value);
+    if (c == '\n') {
+      lineBuffer[lineLength] = '\0';
+      if (!lineOverflow && lineLength > 0) consumeLine(lineBuffer);
+      if (lineOverflow) ++hostLink.parseErrors;
+      lineLength = 0;
+      lineOverflow = false;
+      continue;
+    }
+    if (c == '\r') continue;
+    if (lineLength + 1 >= SERIAL_LINE_MAX) {
+      // Drop the whole line rather than feeding the parser a truncated object.
+      lineOverflow = true;
+      continue;
+    }
+    lineBuffer[lineLength++] = c;
+  }
+}
+
+void requestHelloIfSilent() {
+  if (live.host.valid || hostLink.snapshots > 0) return;
+  if (millis() - lastHelloRequest < HELLO_RETRY_MS) return;
+  lastHelloRequest = millis();
+  requestHello();
+}
+
+}  // namespace
+
+void setup() {
+  // The RX buffer must be sized before the driver starts, and it needs to hold
+  // a full 900-byte record plus whatever arrives while a repaint is in flight.
+  Serial.setRxBufferSize(2048);
+  Serial.begin(115200);
+
+  resetContext(live);
+  initialiseGroups(live);
+
+  collectSelfReport();
+
+  lcd.init();
+  lcd.setRotation(1);
+  lcd.setBrightness(220);
+  uiBegin();
+
+  uiBoot("display and touch", 20);
+  selfReport.displayOk = true;
+
+  uiBoot("microSD", 45);
+  storageBegin();
+  refreshSelfReport();
+  storageListSessions();
+
+  uiBoot(sdReady ? "logging to microSD" : "no microSD - logging off", 65);
+  wifiBegin();
+
+  uiBoot("waiting for host agent", 100);
+  view = View::DASHBOARD;
+  uiRender();
+  requestHello();
+}
+
+void loop() {
+  pumpSerial();
+  wifiLoop();
+  handleTouch();
+  updateLinkState();
+  requestHelloIfSilent();
+
+  // Repaint moving values at a fixed ceiling rather than once per record, so a
+  // fast agent cannot drive the panel faster than it can draw.
+  uint32_t now = millis();
+  if ((view == View::DASHBOARD || view == View::DETAIL) && now - lastValueRefresh >= REDRAW_MIN_MS) {
+    lastValueRefresh = now;
+    uiRefreshValues();
+  }
+  if (now - lastFlushAt >= 30000) {
+    lastFlushAt = now;
+    storageFlush();
+  }
+}

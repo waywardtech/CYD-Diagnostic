@@ -1,0 +1,12 @@
+# PlatformIO
+.pio/
+firmware/.pio/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local archives
+CYD-System-Inspector.zip

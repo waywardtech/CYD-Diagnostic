@@ -1,0 +1,14 @@
+[Unit]
+Description=CYD System Inspector agent
+After=multi-user.target
+
+[Service]
+Type=simple
+User=REPLACE_WITH_USERNAME
+WorkingDirectory=REPLACE_WITH_AGENT_DIRECTORY
+ExecStart=REPLACE_WITH_AGENT_DIRECTORY/.venv/bin/python REPLACE_WITH_AGENT_DIRECTORY/system_inspector_agent.py --port REPLACE_WITH_SERIAL_PORT
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

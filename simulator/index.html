@@ -1,0 +1,938 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CYD System Inspector — Simulator</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    margin: 0; min-height: 100vh; background: #080b08; color: #cfe;
+    font-family: ui-monospace, Menlo, Consolas, monospace;
+    display: grid; place-items: center; gap: 14px; padding: 20px;
+  }
+  canvas {
+    width: min(96vw, 960px); height: auto; image-rendering: pixelated;
+    border: 9px solid #181c18; border-radius: 12px; box-shadow: 0 15px 60px #000;
+    touch-action: manipulation; cursor: pointer;
+  }
+  .bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: center; }
+  button, label.file {
+    background: #11301a; color: #bfe9bf; border: 1px solid #2d6b3d;
+    padding: .5em .9em; border-radius: 4px; font: inherit; font-size: 13px; cursor: pointer;
+  }
+  button:hover, label.file:hover { background: #1a4527; }
+  button[aria-pressed="true"] { background: #2d6b3d; color: #eafbea; }
+  input[type=file] { display: none; }
+  p { max-width: 760px; margin: 0; color: #9db89d; font-size: 13px; line-height: 1.5; text-align: center; }
+  code { color: #ffea7d; }
+  #source { color: #7f9a7f; font-size: 12px; }
+</style>
+
+<canvas id="screen" width="320" height="240" aria-label="CYD System Inspector simulator"></canvas>
+
+<div class="bar">
+  <button id="live" aria-pressed="true">Simulated motion: on</button>
+  <label class="file">Load a capture<input type="file" id="file" accept=".ndjson,.json,.txt"></label>
+  <button id="attach">Simulate a USB attach</button>
+  <button id="reset">Reset to dashboard</button>
+</div>
+<p>
+  This is the real firmware layout driven by the real protocol. The bundled
+  capture describes an invented Raspberry Pi — a capture from a real machine
+  carries its hostname, addresses and attached hardware, so none is committed
+  here. Point it at your own with
+  <code>python system_inspector_agent.py --export my-host.ndjson</code> and load it above.
+  Click the screen exactly as you would touch the panel.
+</p>
+<p id="source">loading capture…</p>
+
+<script>
+(() => {
+'use strict';
+
+// ---------------------------------------------------------------------------
+// Layout and palette, mirrored from firmware/src/config.h so this preview is
+// pixel-faithful. Colours are the RGB565 constants converted to sRGB.
+// ---------------------------------------------------------------------------
+const W = 320, H = 240;
+const HEADER_H = 32, NAV_Y = 219, NAV_H = 18, ROW_H = 24;
+const DEVICE_ROW_H = 28, CHECK_ROW_H = 28;
+const NAV_COUNT = 4, NAV_GAP = 3;
+const NAV_W = Math.floor((W - NAV_GAP * (NAV_COUNT + 1)) / NAV_COUNT);
+const CHAR_W = 6, CHAR_H = 8;
+
+const C = {
+  black: '#000000', dim: '#181818', grid: '#484848', pale: '#b8bcb8',
+  green: '#00fc00', amber: '#fffc00', red: '#f80000', cyan: '#00fcf8',
+  muted: '#787c78',   // secondary text; `dim` is for unlit meter cells only
+};
+
+const TILE_X = [4, 110, 216], TILE_Y = [46, 128], TILE_W = 100, TILE_H = 76;
+const HISTORY_POINTS = 120;
+const MAX_DEVICES_PER_GROUP = 16;
+
+const GROUP_ORDER = ['compute', 'storage', 'volumes', 'network', 'usb', 'display',
+  'audio', 'input', 'wireless', 'bus', 'serial', 'power', 'sensors', 'peripherals'];
+const GROUP_TITLES = {
+  compute: 'CPU / GPU / MEMORY', storage: 'PHYSICAL DISKS', volumes: 'MOUNTED VOLUMES',
+  network: 'NETWORK LINKS', usb: 'USB DEVICES', display: 'DISPLAYS', audio: 'AUDIO',
+  input: 'INPUT DEVICES', wireless: 'BLUETOOTH / RADIO', bus: 'I2C / SPI / GPIO',
+  serial: 'SERIAL PORTS', power: 'BATTERY / POWER', sensors: 'SENSORS / FANS',
+  peripherals: 'OTHER PERIPHERALS',
+};
+
+const METRICS = ['CPU', 'MEMORY', 'DISK', 'TEMPERATURE', 'NETWORK', 'DISK_IO', 'BATTERY'];
+const METRIC_LABEL = {
+  CPU: 'CPU LOAD', MEMORY: 'MEMORY', DISK: 'DISK USED', TEMPERATURE: 'CPU TEMP',
+  NETWORK: 'NETWORK', DISK_IO: 'DISK I/O', BATTERY: 'BATTERY',
+};
+const METRIC_UNIT = {
+  CPU: '%', MEMORY: '%', DISK: '%', BATTERY: '%', TEMPERATURE: 'C',
+  NETWORK: 'MB/s', DISK_IO: 'MB/s',
+};
+const METRIC_MAX = {
+  CPU: 100, MEMORY: 100, DISK: 100, BATTERY: 100, TEMPERATURE: 95,
+  NETWORK: 20 * 1024 * 1024, DISK_IO: 20 * 1024 * 1024,
+};
+const TILE_METRIC = ['CPU', 'MEMORY', 'DISK', 'NETWORK', 'DISK_IO', 'TEMPERATURE'];
+
+// ---------------------------------------------------------------------------
+// Instrument state: the same shape the firmware keeps.
+// ---------------------------------------------------------------------------
+const state = {
+  view: 'DASHBOARD',
+  metric: 'CPU',
+  group: 0,
+  scroll: 0,
+  problemsOnly: false,
+  reviewing: false,
+  host: null,
+  metrics: {},
+  health: [],
+  series: Object.fromEntries(METRICS.map(m => [m, []])),
+  groups: Object.fromEntries(GROUP_ORDER.map(g => [g, { items: [], overflow: 0, scan: 0 }])),
+  diagnostics: null,
+  events: [],
+  link: { state: 'WAIT', snapshots: 0, lines: 0, bad: 0, bytes: 0, version: 0 },
+  sessions: ['pi4-kitchen_418221.ndjson', 'macbook-air_2291.ndjson', 'windows-desktop_8841.ndjson'],
+  i2c: null,
+};
+
+// The CYD's own hardware, as the SELF screen reports it. These are the values a
+// real ESP32-2432S028R returns; the simulator cannot read them from a browser.
+const SELF = {
+  chip: 'ESP32-D0WD', rev: 3, cores: 2, mhz: 240,
+  flash: 4 * 1024 * 1024, psram: 0,
+  heapFree: 212000, heapTotal: 327680, heapBlock: 110000,
+  sketchUsed: 1131849, sketchFree: 3145728 - 1131849,
+  mac: '3C:61:05:12:AB:CD', sdk: 'v4.4.7', reset: 'power on',
+  sdPresent: true, sdType: 'SDHC', sdBytes: 15931539456, sdUsed: 48234496,
+};
+
+const I2C_SAMPLE = [
+  { address: 0x3c, guess: 'SSD1306/SH1106 OLED' },
+  { address: 0x76, guess: 'TCA9548A mux / BMP280/BME280 pressure' },
+];
+
+// ---------------------------------------------------------------------------
+// Canvas helpers. Text advances a fixed 6 px cell per character so the output
+// matches the device's bitmap font rather than the browser's metrics.
+// ---------------------------------------------------------------------------
+const canvas = document.getElementById('screen');
+const g = canvas.getContext('2d');
+
+function text(str, x, y, size = 1, colour = C.pale) {
+  if (str === null || str === undefined) return;
+  g.fillStyle = colour;
+  g.font = `${size * CHAR_H}px ui-monospace, monospace`;
+  g.textBaseline = 'top';
+  const s = String(str);
+  for (let i = 0; i < s.length; i++) g.fillText(s[i], x + i * CHAR_W * size, y);
+}
+
+function clipped(str, x, y, maxPx, colour = C.pale, size = 1) {
+  const limit = Math.floor(maxPx / (CHAR_W * size));
+  let s = String(str ?? '');
+  if (s.length > limit) s = s.slice(0, Math.max(0, limit - 1)) + '~';
+  text(s, x, y, size, colour);
+}
+
+function rect(x, y, w, h, colour) { g.fillStyle = colour; g.fillRect(x, y, w, h); }
+
+function frame(x, y, w, h, colour, radius = 4) {
+  g.strokeStyle = colour; g.lineWidth = 1;
+  g.beginPath();
+  if (g.roundRect) g.roundRect(x + 0.5, y + 0.5, w - 1, h - 1, radius);
+  else g.rect(x + 0.5, y + 0.5, w - 1, h - 1);
+  g.stroke();
+}
+
+function hline(x, y, w, colour) { rect(x, y, w, 1, colour); }
+function vline(x, y, h, colour) { rect(x, y, 1, h, colour); }
+
+function navX(index) { return NAV_GAP + index * (NAV_W + NAV_GAP); }
+
+function button(x, y, w, h, label, colour) {
+  frame(x, y, w, h, colour);
+  const width = label.length * CHAR_W;
+  const textX = Math.max(x + 2, x + Math.floor((w - width) / 2));
+  clipped(label, textX, y + Math.floor((h - CHAR_H) / 2), w - 4, colour);
+}
+
+function meterColour(ratio) {
+  if (ratio === null || Number.isNaN(ratio)) return C.dim;
+  if (ratio < 0.55) return C.green;
+  if (ratio < 0.78) return C.amber;
+  return C.red;
+}
+
+function deviceColour(status) {
+  return { ok: C.green, warn: C.amber, error: C.red, off: C.grid }[status] || C.pale;
+}
+
+function checkColour(status) {
+  return { pass: C.green, warn: C.amber, fail: C.red, skip: C.grid }[status] || C.cyan;
+}
+
+function ratioOf(value, maximum) {
+  if (value === null || value === undefined || Number.isNaN(value)) return null;
+  return Math.min(1, Math.max(0, value / maximum));
+}
+
+function humanBytes(value) {
+  if (value === null || value === undefined || Number.isNaN(value)) return '-';
+  const units = ['B', 'K', 'M', 'G', 'T'];
+  let size = Number(value), unit = 0;
+  while (size >= 1024 && unit < 4) { size /= 1024; unit++; }
+  return (unit === 0 || size >= 100 ? size.toFixed(0) : size.toFixed(1)) + units[unit];
+}
+
+function humanSeconds(total) {
+  if (!Number.isFinite(total)) return '-';
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  if (days) return `${days}d ${hours}h`;
+  if (hours) return `${hours}h ${minutes}m`;
+  return `${minutes}m`;
+}
+
+// ---------------------------------------------------------------------------
+// Record handling: the same routing the firmware performs, including paging.
+// ---------------------------------------------------------------------------
+function metricValue(metric) {
+  const m = state.metrics;
+  switch (metric) {
+    case 'CPU': return m.cpu_pct;
+    case 'MEMORY': return m.mem_pct;
+    case 'DISK': return m.disk_pct;
+    case 'TEMPERATURE': return m.cpu_temp_c;
+    case 'NETWORK': return nanMax(m.net_rx_bps, m.net_tx_bps);
+    case 'DISK_IO': return nanMax(m.disk_read_bps, m.disk_write_bps);
+    case 'BATTERY': return m.battery_pct;
+    default: return null;
+  }
+}
+
+function nanMax(a, b) {
+  const x = (a === null || a === undefined) ? null : a;
+  const y = (b === null || b === undefined) ? null : b;
+  if (x === null) return y;
+  if (y === null) return x;
+  return Math.max(x, y);
+}
+
+function pushHistory() {
+  for (const metric of METRICS) {
+    const series = state.series[metric];
+    series.push(metricValue(metric));
+    if (series.length > HISTORY_POINTS) series.shift();
+  }
+}
+
+function applyRecord(record) {
+  state.link.lines++;
+  state.link.bytes += JSON.stringify(record).length + 1;
+  if (record.v) state.link.version = record.v;
+  switch (record.type) {
+    case 'hello':
+      state.host = record.host || {};
+      state.host.address = (record.network && record.network.addresses || [])[0] || '';
+      for (const metric of METRICS) state.series[metric] = [];
+      for (const key of GROUP_ORDER) state.groups[key] = { items: [], overflow: 0, scan: 0 };
+      state.diagnostics = null;
+      break;
+    case 'snapshot':
+      state.metrics = record.metrics || {};
+      state.health = record.health || [];
+      pushHistory();
+      state.link.snapshots++;
+      state.link.state = 'LIVE';
+      break;
+    case 'inventory': {
+      const group = state.groups[record.group];
+      if (!group) break;                       // a group this build does not know
+      if (group.scan !== record.scan || record.page === 0) {
+        group.items = [];
+        group.scan = record.scan;
+      }
+      group.overflow = record.overflow || 0;
+      for (const item of record.items || []) {
+        if (group.items.length >= MAX_DEVICES_PER_GROUP) { group.overflow++; continue; }
+        group.items.push(item);
+      }
+      break;
+    }
+    case 'diagnostic': {
+      if (!state.diagnostics || state.diagnostics.scan !== record.scan || record.page === 0) {
+        state.diagnostics = { scan: record.scan, checks: [], summary: record.summary || {} };
+      }
+      if (record.summary) state.diagnostics.summary = record.summary;
+      state.diagnostics.checks.push(...(record.checks || []));
+      break;
+    }
+    case 'event':
+      state.events.push({ name: record.name, group: record.group, attached: record.kind === 'attach' });
+      if (state.events.length > 8) state.events.shift();
+      break;
+    default:
+      break;
+  }
+}
+
+function totalDevices() {
+  return GROUP_ORDER.reduce((sum, key) => sum + state.groups[key].items.length, 0);
+}
+
+function populatedGroups() {
+  return GROUP_ORDER.filter(key => state.groups[key].items.length > 0);
+}
+
+// ---------------------------------------------------------------------------
+// Drawing: one function per view, matching firmware/src/ui.cpp.
+// ---------------------------------------------------------------------------
+function linkColour() {
+  return { LIVE: C.green, STALE: C.amber, LOST: C.red }[state.link.state] || C.grid;
+}
+
+function header(title, subtitle, subtitleColour = C.pale) {
+  rect(0, 0, W, HEADER_H, C.black);
+  clipped(title, 6, 4, 22 * CHAR_W * 2, C.green, 2);
+  const label = state.reviewing ? 'SAVED' : state.link.state;
+  const colour = state.reviewing ? C.cyan : linkColour();
+  const width = label.length * CHAR_W + 8;
+  frame(W - width - 4, 4, width, 13, colour, 3);
+  clipped(label, W - width, 7, 8 * CHAR_W, colour);
+  if (subtitle) clipped(subtitle, 6, 22, 50 * CHAR_W, subtitleColour);
+  hline(0, HEADER_H, W, C.grid);
+}
+
+function navLabels() {
+  switch (state.view) {
+    case 'DASHBOARD': return [['DEVICES', C.cyan], ['DIAG', C.amber], ['SELF', C.pale], ['MENU', C.green]];
+    case 'DETAIL': return [['BACK', C.cyan], ['PREV', C.pale], ['NEXT', C.pale],
+      state.reviewing ? ['LIVE', C.green] : null];
+    case 'DEVICE_GROUPS': return [['BACK', C.cyan], ['UP', C.pale], ['DOWN', C.pale], ['RESCAN', C.amber]];
+    case 'DEVICE_LIST': return [['BACK', C.cyan], ['UP', C.pale], ['DOWN', C.pale], ['RESCAN', C.amber]];
+    case 'DIAGNOSTICS': return [['BACK', C.cyan], ['UP', C.pale], ['DOWN', C.pale],
+      [state.problemsOnly ? 'ALL' : 'ISSUES', C.amber]];
+    case 'SELF': return [['BACK', C.cyan], ['I2C SCAN', C.amber], ['REFRESH', C.pale], ['RUN DIAG', C.green]];
+    case 'HISTORY': return [['BACK', C.cyan], ['UP', C.pale], ['DOWN', C.pale],
+      state.reviewing ? ['LIVE', C.green] : null];
+    case 'MENU': case 'EVENTS': return [['BACK', C.cyan], null, null, null];
+    case 'SETTINGS': return [['BACK', C.cyan], ['WI-FI', C.amber], ['RESEARCH', C.cyan], null];
+    default: return [null, null, null, null];
+  }
+}
+
+function drawNav() {
+  rect(0, NAV_Y - 2, W, H - NAV_Y + 2, C.black);
+  navLabels().forEach((entry, index) => {
+    if (!entry) return;
+    button(navX(index), NAV_Y, NAV_W, NAV_H, entry[0], entry[1]);
+  });
+}
+
+function pixelMeter(x, y, width, height, ratio) {
+  const ROWS = 6, COLS = 16;
+  const cellW = Math.max(1, Math.floor((width - COLS) / COLS));
+  const cellH = Math.max(1, Math.floor((height - ROWS) / ROWS));
+  const active = ratio === null ? 0 : Math.round(ratio * ROWS * COLS);
+  for (let row = ROWS - 1; row >= 0; row--) {
+    for (let col = 0; col < COLS; col++) {
+      const index = (ROWS - 1 - row) * COLS + col;
+      const colour = index < active ? meterColour((index + 1) / (ROWS * COLS)) : C.dim;
+      rect(x + col * (cellW + 1), y + row * (cellH + 1), cellW, cellH, colour);
+    }
+  }
+}
+
+function trace(x, y, width, height, metric, grid) {
+  rect(x, y, width, height, C.black);
+  if (grid) {
+    for (let row = 0; row <= 4; row++) hline(x, y + Math.floor(row * height / 4), width, C.grid);
+    for (let col = 0; col <= 6; col++) vline(x + Math.floor(col * width / 6), y, height, C.grid);
+  }
+  const series = state.series[metric];
+  const maximum = METRIC_MAX[metric];
+  let previous = null;
+  for (let i = 0; i < series.length; i++) {
+    const ratio = ratioOf(series[i], maximum);
+    if (ratio === null) { previous = null; continue; }
+    const px = x + Math.floor(i * (width - 2) / (HISTORY_POINTS - 1));
+    const py = y + height - 2 - Math.floor(ratio * (height - 3));
+    const colour = meterColour(ratio);
+    if (previous) {
+      g.strokeStyle = colour; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(previous[0] + 0.5, previous[1] + 0.5);
+      g.lineTo(px + 0.5, py + 0.5); g.stroke();
+    }
+    rect(px, py - 1, 2, 2, colour);
+    previous = [px, py];
+  }
+}
+
+function metricText(metric) {
+  const value = metricValue(metric);
+  if (value === null || value === undefined || Number.isNaN(value)) return '---';
+  const unit = METRIC_UNIT[metric];
+  if (metric === 'NETWORK' || metric === 'DISK_IO') {
+    const mb = value / (1024 * 1024);
+    return (mb < 10 ? mb.toFixed(1) : mb.toFixed(0)) + unit;
+  }
+  return (value < 10 ? value.toFixed(1) : value.toFixed(0)) + unit;
+}
+
+function dashboardSubtitle() {
+  if (!state.host) return 'no host yet - start the agent';
+  if (state.health.length) return state.health[0];
+  return state.host.model ? `${state.host.name} - ${state.host.model}` : state.host.name;
+}
+
+function drawDashboard() {
+  const warning = state.health.length > 0;
+  header('SYSTEM INSPECTOR', dashboardSubtitle(), warning ? C.amber : C.pale);
+  TILE_METRIC.forEach((metric, index) => {
+    const x = TILE_X[index % 3], y = TILE_Y[Math.floor(index / 3)];
+    frame(x, y, TILE_W, TILE_H, C.grid, 5);
+    clipped(METRIC_LABEL[metric], x + 5, y + 5, 15 * CHAR_W, C.pale);
+    const ratio = ratioOf(metricValue(metric), METRIC_MAX[metric]);
+    clipped(metricText(metric), x + 5, y + 17, TILE_W - 10, meterColour(ratio), 2);
+    pixelMeter(x + 5, y + 36, TILE_W - 10, 12, ratio);
+    trace(x + 5, y + 52, TILE_W - 10, 20, metric, false);
+  });
+  const devices = totalDevices();
+  const diag = state.diagnostics;
+  let footer, colour = C.pale;
+  if (diag) {
+    const s = diag.summary;
+    footer = `${devices} devices | ${s.warn || 0} warn ${s.fail || 0} fail`;
+    colour = (s.fail > 0) ? C.red : (s.warn > 0) ? C.amber : C.pale;
+  } else {
+    footer = devices > 0 ? `${devices} devices | scanning...` : 'waiting for inventory';
+  }
+  rect(0, 207, W, CHAR_H, C.black);
+  clipped(footer, 6, 207, 52 * CHAR_W, colour);
+  drawNav();
+}
+
+function drawDetail() {
+  header(METRIC_LABEL[state.metric], state.host ? state.host.name : 'no host');
+  const metric = state.metric;
+  const ratio = ratioOf(metricValue(metric), METRIC_MAX[metric]);
+  clipped(metricText(metric), 8, 42, 90, meterColour(ratio), 3);
+  pixelMeter(180, 42, 134, 30, ratio);
+  trace(10, 84, 300, 86, metric, true);
+
+  const series = state.series[metric].filter(v => v !== null && v !== undefined && !Number.isNaN(v));
+  let line = 'NO SAMPLES YET';
+  if (series.length) {
+    const low = Math.min(...series), high = Math.max(...series);
+    const average = series.reduce((a, b) => a + b, 0) / series.length;
+    line = `LOW ${low.toFixed(1)}   AVG ${average.toFixed(1)}   HIGH ${high.toFixed(1)}`;
+  }
+  clipped(line, 10, 176, 52 * CHAR_W, C.pale);
+
+  const m = state.metrics;
+  let extra = '';
+  if (metric === 'NETWORK') extra = `RX ${humanBytes(m.net_rx_bps)}/s    TX ${humanBytes(m.net_tx_bps)}/s`;
+  else if (metric === 'DISK_IO') extra = `READ ${humanBytes(m.disk_read_bps)}/s  WRITE ${humanBytes(m.disk_write_bps)}/s`;
+  else if (metric === 'MEMORY') extra = `${humanBytes(m.mem_used_b)} of ${humanBytes(m.mem_total_b)}   SWAP ${(m.swap_pct ?? 0).toFixed(0)}%`;
+  else if (metric === 'DISK') extra = `${humanBytes(m.disk_used_b)} of ${humanBytes(m.disk_total_b)} used`;
+  else if (metric === 'CPU') extra = `LOAD ${(m.load_1m ?? 0).toFixed(2)}   ${(m.cpu_freq_mhz ?? 0).toFixed(0)} MHz   ${m.procs ?? -1} procs`;
+  else if (metric === 'BATTERY') extra = m.battery_plugged ? 'ON AC / CHARGING' : 'ON BATTERY';
+  if (extra) clipped(extra, 10, 190, 52 * CHAR_W, C.cyan);
+  drawNav();
+}
+
+function rowsPerPage(rowHeight) {
+  return Math.floor((NAV_Y - 8 - (HEADER_H + 6)) / rowHeight);
+}
+
+function worstStatus(items) {
+  let worst = '';
+  for (const item of items) {
+    if (item.status === 'error') return 'error';
+    if (item.status === 'warn') worst = 'warn';
+    else if (!worst && item.status === 'ok') worst = 'ok';
+  }
+  return worst;
+}
+
+function drawDeviceGroups() {
+  const groups = populatedGroups();
+  header('CONNECTED', `${totalDevices()} devices in ${groups.length} categories`);
+  if (!groups.length) {
+    clipped('No inventory yet. Tap RESCAN to ask the host.', 8, 44, 52 * CHAR_W, C.amber);
+    drawNav();
+    return;
+  }
+  const rows = rowsPerPage(ROW_H);
+  for (let row = 0; row < rows; row++) {
+    const index = state.scroll + row;
+    if (index >= groups.length) break;
+    const key = groups[index], group = state.groups[key];
+    const y = HEADER_H + 6 + row * ROW_H;
+    frame(4, y, W - 8, ROW_H - 4, C.grid, 3);
+    rect(9, y + 6, 6, 6, deviceColour(worstStatus(group.items)));
+    clipped(GROUP_TITLES[key], 20, y + 6, 36 * CHAR_W, C.pale);
+    const count = String(group.items.length);
+    clipped(count, W - 14 - count.length * CHAR_W, y + 6, 6 * CHAR_W, C.cyan);
+  }
+  clipped(`${state.scroll + 1}-${Math.min(state.scroll + rows, groups.length)} of ${groups.length}`,
+    6, 208, 30 * CHAR_W, C.dim);
+  drawNav();
+}
+
+function drawDeviceList() {
+  const key = populatedGroups()[state.group] || GROUP_ORDER[0];
+  const group = state.groups[key];
+  const subtitle = group.overflow > 0
+    ? `${group.items.length} shown, ${group.overflow} more on the host`
+    : `${group.items.length} device(s)`;
+  header(GROUP_TITLES[key], subtitle);
+  const rows = Math.floor((NAV_Y - 8 - (HEADER_H + 6)) / DEVICE_ROW_H);
+  for (let row = 0; row < rows; row++) {
+    const index = state.scroll + row;
+    if (index >= group.items.length) break;
+    const device = group.items[index];
+    const y = HEADER_H + 6 + row * DEVICE_ROW_H;
+    rect(4, y, 3, DEVICE_ROW_H - 6, deviceColour(device.status));
+    clipped(device.name, 12, y + 1, 51 * CHAR_W, C.pale);
+    clipped(device.detail, 12, y + 12, 51 * CHAR_W, C.muted);
+  }
+  clipped(`${state.scroll + 1}-${Math.min(state.scroll + rows, group.items.length)} of ${group.items.length}`,
+    6, 208, 30 * CHAR_W, C.dim);
+  drawNav();
+}
+
+function visibleChecks() {
+  if (!state.diagnostics) return [];
+  return state.diagnostics.checks.filter(check =>
+    !state.problemsOnly || check.status === 'warn' || check.status === 'fail');
+}
+
+function drawDiagnostics() {
+  const diag = state.diagnostics;
+  if (!diag) {
+    header('DIAGNOSTIC', 'no sweep yet');
+    clipped('No diagnostic yet. Tap RUN to sweep the host.', 8, 44, 52 * CHAR_W, C.amber);
+    drawNav();
+    return;
+  }
+  const s = diag.summary;
+  const subtitle = `${s.verdict}  score ${s.score}  ${s.pass || 0} pass ${s.warn || 0} warn ${s.fail || 0} fail`;
+  const colour = (s.fail > 0) ? C.red : (s.warn > 0) ? C.amber : C.green;
+  header('DIAGNOSTIC', subtitle, colour);
+  const checks = visibleChecks();
+  if (!checks.length) {
+    clipped('Nothing to worry about in this sweep.', 8, 44, 52 * CHAR_W, C.green);
+    drawNav();
+    return;
+  }
+  const rows = Math.floor((NAV_Y - 8 - (HEADER_H + 6)) / CHECK_ROW_H);
+  for (let row = 0; row < rows; row++) {
+    const index = state.scroll + row;
+    if (index >= checks.length) break;
+    const check = checks[index];
+    const y = HEADER_H + 6 + row * CHECK_ROW_H;
+    const tint = checkColour(check.status);
+    frame(4, y, 30, 11, tint, 2);
+    clipped(check.status.toUpperCase(), 7, y + 2, 8 * CHAR_W, tint);
+    clipped(check.title, 40, y + 2, 46 * CHAR_W, C.pale);
+    clipped(check.detail, 40, y + 14, 46 * CHAR_W, C.muted);
+  }
+  clipped(`${state.scroll + 1}-${Math.min(state.scroll + rows, checks.length)} of ${checks.length}` +
+    (state.problemsOnly ? ' (problems)' : ''), 6, 208, 40 * CHAR_W, C.dim);
+  drawNav();
+}
+
+function drawSelf() {
+  header('THIS CYD', `${SELF.chip} rev${SELF.rev}  ${SELF.cores} cores  ${SELF.mhz} MHz`);
+  let y = HEADER_H + 5;
+  const put = (line, colour = C.pale, step = 11) => { clipped(line, 8, y, 52 * CHAR_W, colour); y += step; };
+  put(`FLASH ${humanBytes(SELF.flash)}   PSRAM ${SELF.psram ? humanBytes(SELF.psram) : 'none'}`);
+  put(`HEAP ${humanBytes(SELF.heapFree)} free of ${humanBytes(SELF.heapTotal)}, block ${humanBytes(SELF.heapBlock)}`);
+  put(`SKETCH ${humanBytes(SELF.sketchUsed)} used, ${humanBytes(SELF.sketchFree)} free`);
+  put(`MAC ${SELF.mac}   SDK ${SELF.sdk}`, C.muted);
+  put(`LAST RESET  ${SELF.reset}`, C.muted, 13);
+  if (SELF.sdPresent) {
+    put(`microSD ${SELF.sdType} card ${humanBytes(SELF.sdBytes)}, ${humanBytes(SELF.sdUsed)} used`, C.green, 13);
+  } else {
+    put('microSD  not present - logging disabled', C.amber, 13);
+  }
+  put(`LINK  ${state.link.state}  v${state.link.version}  ${state.link.snapshots} snapshots`, linkColour());
+  put(`      ${state.link.lines} lines, ${state.link.bad} bad, ${humanBytes(state.link.bytes)} received`, C.muted, 13);
+  if (!state.i2c) {
+    put('I2C  tap SCAN to probe GPIO22/27', C.cyan);
+  } else if (!state.i2c.length) {
+    put('I2C  nothing answered on GPIO22/27', C.muted);
+  } else {
+    put(`I2C  ${state.i2c.length} device(s) on GPIO22/27`, C.green);
+    for (const device of state.i2c.slice(0, 3)) {
+      clipped(`     0x${device.address.toString(16).toUpperCase().padStart(2, '0')}  ${device.guess}`,
+        8, y, 52 * CHAR_W, C.pale);
+      y += 10;
+    }
+  }
+  drawNav();
+}
+
+const MENU_ROWS = [
+  'RESCAN CONNECTED DEVICES', 'RUN FULL DIAGNOSTIC', 'SESSION HISTORY',
+  'WI-FI AND RESEARCH', 'RECENT DEVICE CHANGES', 'RETURN TO LIVE HOST',
+];
+
+function drawMenu() {
+  header('MENU', 'ask the host for a fresh scan');
+  MENU_ROWS.forEach((label, row) => {
+    const y = HEADER_H + 6 + row * ROW_H;
+    let enabled = true;
+    if (row === 5) enabled = state.reviewing;
+    if (row <= 1) enabled = state.link.state === 'LIVE' || state.link.state === 'STALE';
+    frame(4, y, W - 8, ROW_H - 4, enabled ? C.grid : C.dim, 3);
+    clipped(label, 12, y + 6, 50 * CHAR_W, enabled ? C.pale : C.dim);
+  });
+  if (state.events.length) {
+    const latest = state.events[state.events.length - 1];
+    clipped(`last change: ${latest.attached ? '+' : '-'} ${latest.name}`, 6, 206, 52 * CHAR_W,
+      latest.attached ? C.green : C.amber);
+  }
+  drawNav();
+}
+
+function drawEvents() {
+  header('DEVICE CHANGES', 'attach and detach notices');
+  if (!state.events.length) {
+    clipped('Nothing has been plugged or unplugged yet.', 8, 44, 52 * CHAR_W, C.pale);
+    drawNav();
+    return;
+  }
+  state.events.slice().reverse().forEach((entry, index) => {
+    const y = HEADER_H + 6 + index * 20;
+    if (y > NAV_Y - 24) return;
+    clipped(`${entry.attached ? '+' : '-'} ${entry.name}`, 8, y, 52 * CHAR_W,
+      entry.attached ? C.green : C.amber);
+    clipped(entry.group, 20, y + 9, 40 * CHAR_W, C.muted);
+  });
+  drawNav();
+}
+
+function drawHistory() {
+  header('SESSIONS', 'tap a capture to replay it');
+  const rows = rowsPerPage(ROW_H);
+  for (let row = 0; row < rows; row++) {
+    const index = state.scroll + row;
+    if (index >= state.sessions.length) break;
+    const y = HEADER_H + 6 + row * ROW_H;
+    frame(4, y, W - 8, ROW_H - 4, C.grid, 3);
+    clipped(state.sessions[index], 10, y + 6, 50 * CHAR_W, C.pale);
+  }
+  clipped(`${state.scroll + 1}-${Math.min(state.scroll + rows, state.sessions.length)} of ${state.sessions.length}`,
+    6, 208, 30 * CHAR_W, C.dim);
+  drawNav();
+}
+
+function drawSettings() {
+  header('WI-FI & RESEARCH', 'credentials never leave this device');
+  let y = HEADER_H + 10;
+  clipped('WI-FI: offline - logging still active', 8, y, 52 * CHAR_W, C.pale); y += 18;
+  clipped(`HOST MODEL: ${state.host && state.host.model ? state.host.model : 'not supplied'}`,
+    8, y, 52 * CHAR_W, C.pale); y += 14;
+  clipped('LATEST RESEARCH:', 8, y, 52 * CHAR_W, C.amber); y += 12;
+  const lines = [
+    'Research is never automatic. Tapping',
+    'RESEARCH sends only the reported model',
+    'name to a public documentation endpoint,',
+    'and nothing else leaves the device.',
+  ];
+  for (const line of lines) { clipped(line, 8, y, 52 * CHAR_W, C.pale); y += 11; }
+  drawNav();
+}
+
+function draw() {
+  rect(0, 0, W, H, C.black);
+  ({
+    DASHBOARD: drawDashboard, DETAIL: drawDetail, DEVICE_GROUPS: drawDeviceGroups,
+    DEVICE_LIST: drawDeviceList, DIAGNOSTICS: drawDiagnostics, SELF: drawSelf,
+    HISTORY: drawHistory, MENU: drawMenu, EVENTS: drawEvents, SETTINGS: drawSettings,
+  }[state.view] || drawDashboard)();
+}
+
+// ---------------------------------------------------------------------------
+// Touch routing, mirroring firmware/src/main.cpp.
+// ---------------------------------------------------------------------------
+function navHit(x, y) {
+  if (y < NAV_Y - 4 || y > NAV_Y + NAV_H + 2) return -1;
+  for (let i = 0; i < NAV_COUNT; i++) {
+    const left = navX(i);
+    if (x >= left - 2 && x <= left + NAV_W + 2) return i;
+  }
+  return -1;
+}
+
+function tileHit(x, y) {
+  for (let i = 0; i < 6; i++) {
+    const tx = TILE_X[i % 3], ty = TILE_Y[Math.floor(i / 3)];
+    if (x >= tx && x < tx + TILE_W && y >= ty && y < ty + TILE_H) return i;
+  }
+  return -1;
+}
+
+function rowHit(y, rowHeight, rows) {
+  const top = HEADER_H + 6;
+  if (y < top) return -1;
+  const index = Math.floor((y - top) / rowHeight);
+  return (index < 0 || index >= rows) ? -1 : index;
+}
+
+function goTo(view) { state.view = view; state.scroll = 0; draw(); }
+
+function listCount() {
+  switch (state.view) {
+    case 'DEVICE_GROUPS': return populatedGroups().length;
+    case 'DEVICE_LIST': {
+      const key = populatedGroups()[state.group];
+      return key ? state.groups[key].items.length : 0;
+    }
+    case 'DIAGNOSTICS': return visibleChecks().length;
+    case 'HISTORY': return state.sessions.length;
+    default: return 0;
+  }
+}
+
+function rowHeightFor() {
+  if (state.view === 'DEVICE_LIST') return DEVICE_ROW_H;
+  if (state.view === 'DIAGNOSTICS') return CHECK_ROW_H;
+  return ROW_H;
+}
+
+function scroll(delta) {
+  const rows = rowsPerPage(rowHeightFor());
+  const maximum = Math.max(0, listCount() - rows);
+  state.scroll = Math.min(maximum, Math.max(0, state.scroll + delta * rows));
+  draw();
+}
+
+function onTouch(x, y) {
+  const nav = navHit(x, y);
+  switch (state.view) {
+    case 'DASHBOARD': {
+      const tile = tileHit(x, y);
+      if (tile >= 0) { state.metric = TILE_METRIC[tile]; goTo('DETAIL'); return; }
+      if (nav === 0) goTo('DEVICE_GROUPS');
+      else if (nav === 1) goTo('DIAGNOSTICS');
+      else if (nav === 2) goTo('SELF');
+      else if (nav === 3) goTo('MENU');
+      return;
+    }
+    case 'DETAIL': {
+      const index = METRICS.indexOf(state.metric);
+      if (nav === 0) goTo('DASHBOARD');
+      else if (nav === 1) { state.metric = METRICS[(index + METRICS.length - 1) % METRICS.length]; draw(); }
+      else if (nav === 2) { state.metric = METRICS[(index + 1) % METRICS.length]; draw(); }
+      else if (nav === 3 && state.reviewing) { state.reviewing = false; goTo('DASHBOARD'); }
+      return;
+    }
+    case 'DEVICE_GROUPS': {
+      if (nav === 0) { goTo('DASHBOARD'); return; }
+      if (nav === 1) { scroll(-1); return; }
+      if (nav === 2) { scroll(1); return; }
+      if (nav === 3) { draw(); return; }
+      const row = rowHit(y, ROW_H, rowsPerPage(ROW_H));
+      if (row < 0) return;
+      const index = row + state.scroll;
+      if (index >= populatedGroups().length) return;
+      state.group = index;
+      goTo('DEVICE_LIST');
+      return;
+    }
+    case 'DEVICE_LIST':
+      if (nav === 0) goTo('DEVICE_GROUPS');
+      else if (nav === 1) scroll(-1);
+      else if (nav === 2) scroll(1);
+      return;
+    case 'DIAGNOSTICS':
+      if (nav === 0) goTo('DASHBOARD');
+      else if (nav === 1) scroll(-1);
+      else if (nav === 2) scroll(1);
+      else if (nav === 3) { state.problemsOnly = !state.problemsOnly; state.scroll = 0; draw(); }
+      return;
+    case 'SELF':
+      if (nav === 0) goTo('DASHBOARD');
+      else if (nav === 1) { state.i2c = I2C_SAMPLE; draw(); }
+      else if (nav === 2) draw();
+      return;
+    case 'HISTORY': {
+      if (nav === 0) { goTo('DASHBOARD'); return; }
+      if (nav === 1) { scroll(-1); return; }
+      if (nav === 2) { scroll(1); return; }
+      if (nav === 3 && state.reviewing) { state.reviewing = false; goTo('DASHBOARD'); return; }
+      const row = rowHit(y, ROW_H, rowsPerPage(ROW_H));
+      if (row >= 0) { state.reviewing = true; goTo('DASHBOARD'); }
+      return;
+    }
+    case 'MENU': {
+      if (nav === 0) { goTo('DASHBOARD'); return; }
+      const row = rowHit(y, ROW_H, MENU_ROWS.length);
+      if (row === 0) goTo('DEVICE_GROUPS');
+      else if (row === 1) goTo('DIAGNOSTICS');
+      else if (row === 2) goTo('HISTORY');
+      else if (row === 3) goTo('SETTINGS');
+      else if (row === 4) goTo('EVENTS');
+      else if (row === 5 && state.reviewing) { state.reviewing = false; goTo('DASHBOARD'); }
+      return;
+    }
+    case 'EVENTS':
+      if (nav === 0) goTo('MENU');
+      return;
+    case 'SETTINGS':
+      if (nav === 0) goTo('MENU');
+      else draw();
+      return;
+    default:
+      goTo('DASHBOARD');
+  }
+}
+
+canvas.addEventListener('pointerdown', event => {
+  const bounds = canvas.getBoundingClientRect();
+  onTouch((event.clientX - bounds.left) * W / bounds.width,
+          (event.clientY - bounds.top) * H / bounds.height);
+});
+
+// ---------------------------------------------------------------------------
+// Capture loading and simulated motion.
+// ---------------------------------------------------------------------------
+const sourceLabel = document.getElementById('source');
+
+function loadCapture(ndjson, label) {
+  state.host = null;
+  state.diagnostics = null;
+  state.events = [];
+  state.link = { state: 'WAIT', snapshots: 0, lines: 0, bad: 0, bytes: 0, version: 0 };
+  for (const metric of METRICS) state.series[metric] = [];
+  for (const key of GROUP_ORDER) state.groups[key] = { items: [], overflow: 0, scan: 0 };
+
+  let applied = 0;
+  for (const line of ndjson.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed[0] !== '{') continue;
+    try {
+      applyRecord(JSON.parse(trimmed));
+      applied++;
+    } catch {
+      state.link.bad++;
+    }
+  }
+  // One snapshot gives a flat trace; fabricate a plausible two-minute history
+  // around it so the chart shows what the panel looks like in use.
+  if (state.link.snapshots > 0) seedHistory();
+  sourceLabel.textContent =
+    `${label}: ${applied} records, ${totalDevices()} devices, ` +
+    `${state.diagnostics ? state.diagnostics.checks.length : 0} checks` +
+    (state.link.bad ? `, ${state.link.bad} unparsable lines` : '');
+  draw();
+}
+
+function seedHistory() {
+  const base = {};
+  for (const metric of METRICS) base[metric] = metricValue(metric);
+  for (const metric of METRICS) {
+    const value = base[metric];
+    const series = state.series[metric];
+    series.length = 0;
+    for (let i = 0; i < HISTORY_POINTS; i++) {
+      if (value === null || value === undefined || Number.isNaN(value)) { series.push(null); continue; }
+      const wobble = Math.sin(i / 9 + METRICS.indexOf(metric)) * value * 0.08 + (Math.random() - 0.5) * value * 0.08;
+      series.push(Math.max(0, value + wobble));
+    }
+  }
+}
+
+let motion = true;
+const liveButton = document.getElementById('live');
+liveButton.addEventListener('click', () => {
+  motion = !motion;
+  liveButton.setAttribute('aria-pressed', String(motion));
+  liveButton.textContent = `Simulated motion: ${motion ? 'on' : 'off'}`;
+});
+
+document.getElementById('reset').addEventListener('click', () => {
+  state.reviewing = false;
+  goTo('DASHBOARD');
+});
+
+document.getElementById('attach').addEventListener('click', () => {
+  const names = ['SanDisk Ultra USB 3.0', 'Logitech USB Receiver', 'FT232R USB UART',
+    'Arduino Uno', 'Realtek USB GbE', 'Yubikey OTP+FIDO+CCID'];
+  const name = names[Math.floor(Math.random() * names.length)];
+  applyRecord({ v: 2, type: 'event', kind: 'attach', group: 'usb', name });
+  const group = state.groups.usb;
+  if (group.items.length < MAX_DEVICES_PER_GROUP) {
+    group.items.push({ name, detail: 'just attached', status: 'ok' });
+  }
+  draw();
+});
+
+document.getElementById('file').addEventListener('change', event => {
+  const file = event.target.files && event.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => loadCapture(String(reader.result), file.name);
+  reader.readAsText(file);
+});
+
+// Nudge the live values so the traces move, the way a 1 Hz agent would.
+setInterval(() => {
+  if (!motion || state.reviewing || !state.host) return;
+  const m = state.metrics;
+  const jitter = (value, min, max, amount) =>
+    value === null || value === undefined ? value
+      : Math.min(max, Math.max(min, value + (Math.random() - 0.5) * amount));
+  m.cpu_pct = jitter(m.cpu_pct, 1, 100, 14);
+  m.mem_pct = jitter(m.mem_pct, 5, 100, 2);
+  m.cpu_temp_c = jitter(m.cpu_temp_c, 25, 95, 2);
+  m.net_rx_bps = jitter(m.net_rx_bps, 0, 20 * 1024 * 1024, 400000);
+  m.net_tx_bps = jitter(m.net_tx_bps, 0, 20 * 1024 * 1024, 300000);
+  m.disk_read_bps = jitter(m.disk_read_bps, 0, 20 * 1024 * 1024, 600000);
+  m.disk_write_bps = jitter(m.disk_write_bps, 0, 20 * 1024 * 1024, 400000);
+  pushHistory();
+  state.link.snapshots++;
+  state.link.state = 'LIVE';
+  if (state.view === 'DASHBOARD' || state.view === 'DETAIL') draw();
+}, 1000);
+
+fetch('samples/capture-demo-pi.ndjson')
+  .then(response => response.ok ? response.text() : Promise.reject(new Error(String(response.status))))
+  .then(body => loadCapture(body, 'capture-demo-pi.ndjson'))
+  .catch(() => {
+    sourceLabel.textContent =
+      'No bundled capture found (open this page over http, or load a file above).';
+    draw();
+  });
+
+draw();
+})();
+</script>
+</html>
