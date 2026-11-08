@@ -7,20 +7,28 @@ Computer board, Raspberry Pi, or Mac. A small read-only agent on the host
 streams compact JSON down the USB serial link. The CYD enumerates **everything
 attached to that machine**, runs a **full system diagnostic**, records the
 session to microSD, and keeps logs from every host it visits — on a panel
-modelled on the Discovery's instrument displays in *2001: A Space Odyssey*.
+modelled on the Discovery's instrument displays in *2001: A Space Odyssey* --
+solid blue and purple cards with white ink on black, and the only warm colours
+reserved for caution and for things that have actually gone wrong.
 
 ```
-█ SYS │ S Y S T E M   I N S P E C T O R ███████████████ ▐LIVE▌
-  pi4-kitchen / Raspberry Pi 4 Model B
-█CPU      01█ █MEM      02█ █STO      03█   DEV  →  14 categories, every
-  3 2 %         5 8 %         7 1 %           peripheral the host can see
-  ██████░░░░    ███████░░░    ████████░░   DGN  →  32 checks, pass/warn/fail
-  ▂▃▄▃▂▃▄▅▄▃    ▅▅▆▅▅▆▆▅▅▆    ▇▇▇▇▇▇▇▇▇▇   CYD  →  the display's own hardware
-█NET      04█ █I/O      05█ █THM      06█           plus an I2C bus scan
-  0.1MB/s       0.3MB/s       6 2 C        CMD  →  rescan, history, Wi-Fi
-█ 39 DEV   19 PASS   4 WARN   0 FAIL ████████████████████
-█▌  DEV  ▐█▌  DGN  ▐█▌  CYD  ▐█▌  CMD  ▐█
+█SYS█ S Y S T E M                                         LIVE
+ pi4-kitchen - Raspberry Pi                              █1/2█
+┏━ SCH ━━━━━━━━ 01 ┓ ┏━ CPU ━━━━━━━━ 02 ┓      DEV → 14 categories, every
+┃   ╱▔▔▔▔▔▔▔╲      ┃ ┃   3 2 %          ┃           peripheral the host sees
+┃  ╱________╱▏     ┃ ┃ ▂▃▄▃▂▃▄▅▄▃▂▃▄    ┃      DGN → 32 checks, pass/warn/fail
+┗━ purple ━━━━━━━━━┛ ┗━ blue ━━━━━━━━━━━┛      CYD → the display's own hardware
+┏━ MEM ━━━━━━━━ 03 ┓ ┏━ STO ━━━━━━━━ 04 ┓           plus an I2C scan
+┃   5 8 %          ┃ ┃   7 1 %          ┃      CMD → rescan, history, Wi-Fi
+┃ ▅▅▆▅▅▆▆▅▅▆▅▅▆    ┃ ┃ ▇▇▇▇▇▇▇▇▇▇▇▇▇    ┃
+┗━━━━━━━━━━━━━━━━━━┛ ┗━━━━━━━━━━━━━━━━━━┛
+ 39 DEV 4 WARN 0 FAIL
+┌ DEV ┐   ┌ DGN ┐   ┌ CYD ┐   ┌ CMD ┐
 ```
+
+Four panels to a page, two pages: `1/2` at the right of the second row is the
+pager. Seven panels in all, so every metric keeps a tile of its own and the
+schematic displaces nothing.
 
 And when there is no agent on the other end, it stops waiting and starts
 asking what the cable is plugged into:
@@ -39,9 +47,9 @@ asking what the cable is plugged into:
 █▌ BACK ▐█▌ BAUD ▐█▌ POKE ▐█▌ SAVE ▐█
 ```
 
-A tile is not outlined in its status colour — it *is* its status colour, with
-the mnemonic knocked out in black, so a panel going solid red reads across a
-room. [`DESIGN.md`](DESIGN.md) is the full contract: the five drawing
+A tile is not outlined in its status colour — it *is* its status colour: a
+card is blue or purple while all is well, turns amber at caution and brick at
+critical, so a panel in trouble reads across a room. [`DESIGN.md`](DESIGN.md) is the full contract: the five drawing
 primitives, the measured contrast of every hue, and the fixed pixel bands.
 
 ## What it tells you
@@ -65,6 +73,14 @@ disk encryption, Secure Boot, malware protection, SSH exposure) and system
 state (failed services, pending reboot, clock sync, log volume, device problem
 codes). Each one reports pass, warn, fail, info or **skip with a reason** — a
 check that could not run never pretends to have passed.
+
+**Panel 01 is a schematic, not a meter.** It carries a slowly turning
+orthographic wireframe of the machine on the other end of the cable -- a
+single-board computer, a tower, a laptop, or an honest featureless box when
+the host has not said what it is. The models are a few hundred bytes of
+signed vertices, and the projection has no perspective, because the film's
+displays have none either. A revolution takes twenty seconds. Tap it and it
+opens full size, with the make, model and chassis underneath.
 
 **It identifies what it is plugged into, even with no agent.** The port probe
 listens to whatever is on the wire, detects the baud rate in hardware,

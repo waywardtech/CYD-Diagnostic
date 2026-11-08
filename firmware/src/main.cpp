@@ -22,6 +22,11 @@
 
 CYDDisplay lcd;
 
+// A burst of records coalesces into one repaint rather than one per record.
+bool repaintPending = false;
+uint32_t lastRepaintAt = 0;
+uint32_t lastWireframeAt = 0;
+
 namespace {
 
 char lineBuffer[SERIAL_LINE_MAX];
@@ -90,6 +95,13 @@ void returnToLive() {
 }
 
 void handleDashboardTouch(int x, int y) {
+  // The page indicator is a button, and it sits at the right of the same
+  // row the probe prompt uses, so it is tested first.
+  if (uiPagerHit(x, y)) {
+    uiNextDashboardPage();
+    uiRender();
+    return;
+  }
   // While the panel is offering the probe, the prompt line is a button.
   if (uiProbeOffered() && y >= SUBTITLE_Y - 4 && y < CONTENT_Y) {
     goTo(View::PROBE);
@@ -97,6 +109,12 @@ void handleDashboardTouch(int x, int y) {
   }
   int tile = uiTileHit(x, y);
   if (tile >= 0) {
+    if (tile == uiSchematicSlotIndex()) {
+      // A tap on a chart opens that chart, so a tap on the schematic opens
+      // the schematic -- large, on its own screen.
+      goTo(View::SCHEMATIC);
+      return;
+    }
     selectedMetric = uiTileMetric(tile);
     goTo(View::DETAIL);
     return;
@@ -109,6 +127,10 @@ void handleDashboardTouch(int x, int y) {
     case 3: goTo(View::MENU); break;
     default: break;
   }
+}
+
+void handleSchematicTouch(int x, int y) {
+  if (uiNavHit(x, y) == 0) goTo(View::DASHBOARD);
 }
 
 void handleDetailTouch(int x, int y) {
@@ -200,6 +222,10 @@ void handleHistoryTouch(int x, int y) {
 void handleMenuTouch(int x, int y) {
   if (uiNavHit(x, y) == 0) { goTo(View::DASHBOARD); return; }
   int row = uiRowHit(y, uiListTop(), ROW_H, 7);
+  // A row drawn as unavailable must not act when it is touched. The renderer
+  // and this switch used to decide that separately, so a greyed row could
+  // still navigate.
+  if (row < 0 || !uiMenuRowEnabled(row)) return;
   switch (row) {
     case 0: requestInventory(); goTo(View::DEVICE_GROUPS_VIEW); break;
     case 1: requestDiagnostics(); goTo(View::DIAGNOSTICS); break;
@@ -263,6 +289,7 @@ void handleTouch() {
   switch (view) {
     case View::DASHBOARD: handleDashboardTouch(x, y); break;
     case View::DETAIL: handleDetailTouch(x, y); break;
+    case View::SCHEMATIC: handleSchematicTouch(x, y); break;
     case View::DEVICE_GROUPS_VIEW: handleDeviceGroupsTouch(x, y); break;
     case View::DEVICE_LIST: handleDeviceListTouch(x, y); break;
     case View::DIAGNOSTICS: handleDiagnosticsTouch(x, y); break;
@@ -296,10 +323,13 @@ void consumeLine(const char* line) {
   }
   storageAppend(line);
 
-  if (kind == RecordKind::EVENT && view == View::EVENTS) uiRender();
+  // A burst of records used to repaint once each, wiping the panel black
+  // every time. Flag it instead and let loop() coalesce the burst into one
+  // repaint at a fixed ceiling.
+  if (kind == RecordKind::EVENT && view == View::EVENTS) repaintPending = true;
   if ((kind == RecordKind::INVENTORY && (view == View::DEVICE_GROUPS_VIEW || view == View::DEVICE_LIST)) ||
       (kind == RecordKind::DIAGNOSTIC && view == View::DIAGNOSTICS)) {
-    uiRender();
+    repaintPending = true;
   }
 }
 
@@ -356,6 +386,7 @@ void setup() {
   lcd.init();
   lcd.setRotation(1);
   lcd.setBrightness(220);
+  uiBeginGraphics();
   uiBegin();
 
   uiBoot("display and touch", 20);
@@ -390,11 +421,28 @@ void loop() {
     lastValueRefresh = now;
     uiRefreshValues();
   }
+  // The schematic turns on its own clock, faster than the readings move and
+  // only ever touching its own tile.
+  if (view == View::DASHBOARD && uiSchematicVisible() &&
+      now - lastWireframeAt >= 90) {
+    lastWireframeAt = now;
+    uiRefreshWireframe();
+  }
+  if (view == View::SCHEMATIC && now - lastWireframeAt >= 90) {
+    lastWireframeAt = now;
+    uiAdvanceWireframe();
+    uiRefreshSchematic();
+  }
   // The probe screen is live too: byte counters and the capture window move
   // without any record arriving.
-  if (view == View::PROBE && now - lastValueRefresh >= 500) {
-    lastValueRefresh = now;
-    uiRender();
+  if (view == View::PROBE && now - lastRepaintAt >= LIST_REDRAW_MIN_MS) {
+    lastRepaintAt = now;
+    uiRepaint();
+  }
+  if (repaintPending && now - lastRepaintAt >= LIST_REDRAW_MIN_MS) {
+    repaintPending = false;
+    lastRepaintAt = now;
+    uiRepaint();
   }
   if (now - lastFlushAt >= 30000) {
     lastFlushAt = now;

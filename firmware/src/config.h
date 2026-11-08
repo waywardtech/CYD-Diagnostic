@@ -55,16 +55,26 @@ constexpr uint32_t I2C_FREQUENCY = 100000;
 constexpr int SCREEN_W = 320;
 constexpr int SCREEN_H = 240;
 
-constexpr int HEADER_H = 20;      // the solid header bar
-constexpr int SUBTITLE_Y = 24;    // one line of prose under the bar
-constexpr int CONTENT_Y = 36;     // top of the data field
-constexpr int CONTENT_BOTTOM = 210;
-constexpr int NAV_Y = 214;        // flat colour blocks, edge to edge
-constexpr int NAV_H = 24;
+// One step up, everywhere. The 6 x 8 font at 1:1 is about 1.6 mm tall on a
+// 2.8-inch panel -- legible held close, not from across a desk, which is
+// where a diagnostic panel is read from. Every label, row and reading draws
+// at TEXT or larger; the bands below are sized to carry it. Readings pick
+// the largest size that still fits their field, so they come out larger.
+constexpr int TEXT = 2;
 
+constexpr int HEADER_H = 26;      // code cell, title, link state
+constexpr int SUBTITLE_Y = 30;    // one line of prose under the band
+constexpr int CONTENT_Y = 50;     // top of the data field
+constexpr int CONTENT_BOTTOM = 212;
+constexpr int NAV_Y = 216;        // bracketed cells, edge to edge
+constexpr int NAV_H = 22;
+
+// The menu draws seven rows unscrolled, so ROW_H x 7 must clear the data
+// field: 22 is the ceiling, and a 18 px slab carries 16 px type with 1 px
+// either side. Device and check rows are two lines, so they need the double.
 constexpr int ROW_H = 22;         // group and menu rows
-constexpr int DEVICE_ROW_H = 26;  // two lines: name over detail
-constexpr int CHECK_ROW_H = 26;
+constexpr int DEVICE_ROW_H = 36;  // two lines: name over detail
+constexpr int CHECK_ROW_H = 36;
 
 // Tracking. A 6x8 bitmap font cannot be Eurostile Bold Extended, and the one
 // lever that still reads as it is letter spacing: every label is drawn glyph
@@ -98,6 +108,12 @@ constexpr uint32_t LINK_LOST_MS = 12000;     // no snapshot => link lost
 constexpr uint32_t HELLO_RETRY_MS = 5000;    // ask the host to re-announce
 constexpr uint32_t LOG_FLUSH_MS = 5000;
 constexpr uint32_t REDRAW_MIN_MS = 250;      // ceiling on dashboard repaints
+constexpr uint32_t LIST_REDRAW_MIN_MS = 400; // ceiling on list and probe repaints
+
+// Where a reading stops being calm. The old thresholds called 60% memory a
+// caution, which lit most of the dashboard on a perfectly healthy machine.
+constexpr float LEVEL_CAUTION = 0.78f;
+constexpr float LEVEL_CRITICAL = 0.90f;
 constexpr uint32_t PROBE_OFFER_MS = 15000;   // silence before the dashboard
                                              // suggests the port probe
 
@@ -112,15 +128,38 @@ constexpr uint32_t PROBE_OFFER_MS = 15000;   // silence before the dashboard
 // Names are kept from the previous palette so model.cpp keeps compiling; the
 // values are new.
 // ---------------------------------------------------------------------------
+// The instrument speaks in one hue.
+//
+// The Discovery's panels are not colourful. Each display is a single
+// saturated colour on black, and a second colour appears only when something
+// has gone wrong. The first version of this panel missed that: measured on
+// one dashboard it ran 21% amber against 15% green, with a cyan / magenta /
+// blue nav strip underneath -- five saturated hues competing on a 2.8-inch
+// screen. It read as decoration rather than as an instrument.
+//
+// So: amber IS the instrument. Red means a fault and is used for nothing
+// else, anywhere. Cyan belongs to the port probe alone, because the probe is
+// a different instrument doing a different job -- listening, not reporting.
+// Everything secondary is a shade() of the hue it belongs to, never a new
+// colour. Four hues in the whole firmware, down from eight.
+// Cards. An instrument is a saturated field with white ink, the way the
+// film's panels and the HAL 9000 theme draw them. Contrast is against the
+// white ink printed on each.
+constexpr uint16_t COL_BLUE = 0x1B7A;     // #1E6FD2 a measured load        4.9:1
+constexpr uint16_t COL_PURPLE = 0x4951;   // #4B2A8F flow, and the schematic 10.2:1
+constexpr uint16_t COL_BRICK = 0xB1C5;    // #B03A2A a card in trouble       6.0:1
+constexpr uint16_t COL_GREEN = 0x2E48;    // #2EC846 the port probe only, 9.5:1 on black
+constexpr uint16_t COL_WHITE = 0xFFFF;    // ink on every card
+
+// The same hues as ink on black, where a dark card colour is too dim to draw
+// a one-pixel rule or a line of type in.
+constexpr uint16_t COL_SKY = 0x4CDF;      // #4A9BFF blue as ink,   7.4:1 on black
+constexpr uint16_t COL_LILAC = 0x9BDF;    // #9A7BFF purple as ink, 6.6:1 on black
+
 constexpr uint16_t COL_BLACK = 0x0000;
-constexpr uint16_t COL_AMBER = 0xFBC0;    // #FF7900 Discovery orange, lead accent
-constexpr uint16_t COL_CYAN = 0x06BF;     // #00D7FF ice blue, secondary readouts
-constexpr uint16_t COL_BLUE = 0x4BDF;     // #4A79FF cool panels; 5.5:1 on black
-constexpr uint16_t COL_MAGENTA = 0xF890;  // #FF1084 the diagnostic screen
-constexpr uint16_t COL_GREEN = 0x0680;    // #00D200 nominal
-constexpr uint16_t COL_RED = 0xF800;      // #FF0000 failed
-constexpr uint16_t COL_YELLOW = 0xFE80;   // #FFD200 the port probe; 14.5:1
-constexpr uint16_t COL_PALE = 0xD6B8;     // #D6D7C5 bone white, primary text
+constexpr uint16_t COL_AMBER = 0xFBC0;    // #FF7900 caution, and nothing else
+constexpr uint16_t COL_RED = 0xF800;      // #FF0000 a fault as ink on black
+constexpr uint16_t COL_PALE = 0xD6B8;     // #D6D7C5 prose on black
 constexpr uint16_t COL_MUTED = 0x7BCF;    // #7B797B secondary text
 constexpr uint16_t COL_GRID = 0x5AEB;     // #5A5D5A present but inactive; skipped
 constexpr uint16_t COL_DIM = 0x2124;      // #212421 disabled rows only

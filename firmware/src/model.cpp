@@ -77,9 +77,13 @@ const char* checkStatusLabel(CheckStatus status) {
   }
 }
 
+// The ladder is pale -> amber -> red: a thing that is fine is quiet, a thing
+// that wants attention is the instrument's own hue, a thing that has failed
+// is the only other colour on the panel. A list of healthy devices should not
+// light up, which is what a green chip on every row used to do.
 uint16_t deviceStatusColour(DeviceStatus status) {
   switch (status) {
-    case DeviceStatus::OK: return COL_GREEN;
+    case DeviceStatus::OK: return COL_PALE;
     case DeviceStatus::WARN: return COL_AMBER;
     case DeviceStatus::ERROR: return COL_RED;
     case DeviceStatus::OFF: return COL_GRID;
@@ -89,11 +93,11 @@ uint16_t deviceStatusColour(DeviceStatus status) {
 
 uint16_t checkStatusColour(CheckStatus status) {
   switch (status) {
-    case CheckStatus::PASS: return COL_GREEN;
+    case CheckStatus::PASS: return COL_PALE;
     case CheckStatus::WARN: return COL_AMBER;
     case CheckStatus::FAIL: return COL_RED;
     case CheckStatus::SKIP: return COL_GRID;
-    default: return COL_CYAN;
+    default: return COL_PALE;
   }
 }
 
@@ -132,6 +136,26 @@ float metricMaximum(Metric metric) {
   }
 }
 
+// Percent-of-capacity metrics have a real ceiling. Throughput does not: a
+// link has no "full", and the 20 MB/s guessed for one drew every trace as a
+// flat line along the bottom of its tile on any machine that was not
+// saturating its interface -- which is every machine, nearly all the time.
+bool metricHasCeiling(Metric metric) {
+  return metric != Metric::NETWORK && metric != Metric::DISK_IO;
+}
+
+// What a meter and trace are drawn against. A fixed ceiling where one exists,
+// otherwise the tallest sample in the window, floored at 256 KB/s so an idle
+// link does not amplify its own noise into a mountain range.
+float metricScale(Metric metric, const Series& series, float value) {
+  if (metricHasCeiling(metric)) return metricMaximum(metric);
+  float low, average, high;
+  float peak = series.stats(low, average, high) ? high : 0.0f;
+  if (!isnan(value) && value > peak) peak = value;
+  const float quiet = 256.0f * 1024.0f;
+  return peak > quiet ? peak : quiet;
+}
+
 float metricValue(const Metrics& metrics, Metric metric) {
   switch (metric) {
     case Metric::CPU: return metrics.cpu;
@@ -153,11 +177,23 @@ float safeRatio(float value, float maximum) {
   return ratio;
 }
 
+// Two hues, three readable states. Amber is the instrument working; red is
+// the only colour that means a fault. The difference between calm and caution
+// is carried by meterLevel(), which fills the tile rather than recolouring it.
 uint16_t meterColour(float ratio) {
   if (isnan(ratio)) return COL_DIM;
-  if (ratio < 0.55f) return COL_GREEN;
-  if (ratio < 0.78f) return COL_AMBER;
-  return COL_RED;
+  // The card colour of this level: cool while all is well, amber at caution,
+  // brick at critical. Red is the one warm hue on the panel, which is why it
+  // reads when it arrives.
+  if (ratio < LEVEL_CAUTION) return COL_BLUE;
+  return ratio < LEVEL_CRITICAL ? COL_AMBER : COL_BRICK;
+}
+
+Level meterLevel(float ratio) {
+  if (isnan(ratio)) return Level::UNKNOWN;
+  if (ratio < LEVEL_CAUTION) return Level::CALM;
+  if (ratio < LEVEL_CRITICAL) return Level::CAUTION;
+  return Level::CRITICAL;
 }
 
 void setField(char* destination, size_t size, const char* src) {

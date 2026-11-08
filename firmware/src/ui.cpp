@@ -11,17 +11,34 @@
 #include "selftest.h"
 #include "wifi_portal.h"
 
+// Where the primitives draw. Normally the panel itself; while a tile is being
+// composed it points at an off-screen sprite instead, which is what keeps the
+// dashboard from flickering and lets the wireframe animate.
+static lgfx::LovyanGFX* gfx = &lcd;
+
+void renderCurrentView();
+bool viewBlitsSprites();
+
+// Defined below the anonymous namespace, because ui.h publishes them. They
+// are declared out here so calls from inside the namespace resolve to these
+// and not to a second, namespace-scoped copy.
+bool uiWireframeTile(int panel);
+bool uiSchematicVisible();
+int uiSchematicSlotIndex();
+bool uiMenuRowEnabled(int row);
+void uiAdvanceWireframe();
+
 // ---------------------------------------------------------------------------
 // The visual language here is the Discovery's instrument panels from 2001.
 // Five primitives carry all of it:
 //
 //   tracked()   wide letter-spaced caps, standing in for Eurostile Extended
 //   slab()      reverse video -- a solid block of hue, label punched out black
-//   window()    the inverse: a black cut-out inset into a bar of colour
+//   codeCell()  a slab sized to one mnemonic: the only chrome that fills
 //   brackets()  corner ticks instead of a drawn rectangle
 //   segments()  discrete meter cells, unlit ones shaded from their own hue
 //
-// Two rules keep it legible rather than merely stylish:
+// Three rules keep it legible rather than merely stylish:
 //
 //   1. Tracking is for labels, codes and verdicts. Data strings and prose stay
 //      at the font's own 6 px advance -- a 40-character device name tracked to
@@ -30,13 +47,27 @@
 //   2. No grey draws structure. Inactive cells are a dark mix of their own
 //      hue; the only muted tones in the palette are for text that is
 //      genuinely secondary, and for rows that are genuinely disabled.
+//   3. Filling a region is a statement, so the chrome barely fills at all.
+//      Headers, nav and tile bands identify themselves with a code cell and
+//      a hairline; the brightest pixels inside any frame belong to the
+//      reading it frames, and a solid block means a state, not a label.
 // ---------------------------------------------------------------------------
 
 namespace {
 
 constexpr int CHAR_W = 6;  // default LovyanGFX font, size 1
 constexpr int CHAR_H = 8;
+constexpr int TEXT_H = CHAR_H * TEXT;  // one line of body type
+constexpr int TILE_BAND_H = 20;        // the code band across a tile
 constexpr int NAV_COUNT = 4;
+// The link state sits in a fixed slot at the right of the header. Sizing it
+// to the current label instead let the title grow into the space a longer one
+// would need, and left residue when STALE was replaced by LIVE.
+constexpr int LINK_SLOT_W = 72;
+
+uint16_t viewHue();  // the card colour of the screen being drawn
+uint16_t viewInk();  // the same hue as ink on black
+
 constexpr int NAV_W = 78;
 constexpr int NAV_STRIDE = 80;
 constexpr int NAV_LEFT = 1;
@@ -61,11 +92,49 @@ uint16_t shade(uint16_t colour, uint8_t numerator, uint8_t denominator) {
   return static_cast<uint16_t>((r << 11) | (g << 5) | b);
 }
 
+// Which of black and white reads on a filled field, by luma. Reverse video
+// used to knock everything out in black because every fill was a light hue;
+// the cards are dark and saturated, so their ink is white, and the light
+// amber of a caution keeps black.
+uint16_t inkOn(uint16_t fill) {
+  int r = ((fill >> 11) & 0x1F) * 8;
+  int g = ((fill >> 5) & 0x3F) * 4;
+  int b = (fill & 0x1F) * 8;
+  return (r * 299 + g * 587 + b * 114) / 1000 >= 128 ? COL_BLACK : COL_WHITE;
+}
+
+// Part of the way from `colour` to white. Secondary marks on a card -- the
+// index, the body of a trace -- are the card's own colour, lifted.
+uint16_t lift(uint16_t colour, uint8_t numerator, uint8_t denominator) {
+  int r = (colour >> 11) & 0x1F;
+  int g = (colour >> 5) & 0x3F;
+  int b = colour & 0x1F;
+  r += (0x1F - r) * numerator / denominator;
+  g += (0x3F - g) * numerator / denominator;
+  b += (0x1F - b) * numerator / denominator;
+  return static_cast<uint16_t>((r << 11) | (g << 5) | b);
+}
+
+// Secondary ink on a field: lifted toward white on a dark card, darkened on a
+// light one.
+uint16_t quietOn(uint16_t fill) {
+  return inkOn(fill) == COL_WHITE ? lift(fill, 1, 2) : shade(fill, 3, 5);
+}
+
+// A card colour as ink on black. The dark fields are too dim to draw a
+// one-pixel rule or a line of type in, so each has a brighter twin.
+uint16_t glow(uint16_t colour) {
+  if (colour == COL_BLUE) return COL_SKY;
+  if (colour == COL_PURPLE) return COL_LILAC;
+  if (colour == COL_BRICK) return COL_RED;
+  return colour;
+}
+
 // The gap between glyphs stays constant as the type grows: scaling it too
 // would push a seven-character reading past the edge of its tile.
 int trackAdvance(int size) { return CHAR_W * size + (TRACK_ADV - CHAR_W); }
 
-int trackedWidth(const char* text, int size = 1) {
+int trackedWidth(const char* text, int size = TEXT) {
   if (text == nullptr) return 0;
   int length = static_cast<int>(strlen(text));
   if (length == 0) return 0;
@@ -75,84 +144,116 @@ int trackedWidth(const char* text, int size = 1) {
 // Draws text one glyph at a time with a wider advance than the font's own.
 // Background is always transparent: callers clear the band first, which is
 // also what keeps the 1 Hz value refresh from strobing the whole screen.
-void tracked(int x, int y, const char* text, uint16_t colour, int size = 1,
+void tracked(int x, int y, const char* text, uint16_t colour, int size = TEXT,
              int maxChars = 64) {
   if (text == nullptr) return;
-  lcd.setTextSize(size);
-  lcd.setTextColor(colour);
+  gfx->setTextSize(size);
+  gfx->setTextColor(colour);
   int advance = trackAdvance(size);
   int drawn = 0;
   for (const char* p = text; *p != '\0' && drawn < maxChars; ++p, ++drawn) {
-    lcd.setCursor(x + drawn * advance, y);
-    lcd.write(*p);
+    gfx->setCursor(x + drawn * advance, y);
+    gfx->write(*p);
   }
+}
+
+// The largest size at which `text` still fits `width`, never below TEXT.
+// Readings are the point of the instrument, so a short one is drawn big and
+// a long one only as small as it has to be -- 18% gets three times the
+// height of the body type, 0.5MB/s gets two.
+int fittingSize(const char* text, int width, int limit = 4) {
+  for (int size = limit; size > TEXT; --size) {
+    if (trackedWidth(text, size) <= width) return size;
+  }
+  return TEXT;
 }
 
 // Untracked, for data strings and prose. Truncates with a tilde rather than
 // running off the edge of the panel.
 void printClipped(int x, int y, const char* text, int maxChars, uint16_t colour,
-                  uint8_t size = 1) {
+                  uint8_t size = TEXT) {
   if (text == nullptr) return;
-  lcd.setTextSize(size);
-  lcd.setTextColor(colour);
-  lcd.setCursor(x, y);
+  gfx->setTextSize(size);
+  gfx->setTextColor(colour);
+  gfx->setCursor(x, y);
   int limit = maxChars / size;
   int length = static_cast<int>(strlen(text));
   if (length <= limit) {
-    lcd.print(text);
+    gfx->print(text);
     return;
   }
-  for (int i = 0; i < limit - 1 && i < length; ++i) lcd.write(text[i]);
-  lcd.write('~');
+  for (int i = 0; i < limit - 1 && i < length; ++i) gfx->write(text[i]);
+  gfx->write('~');
+}
+
+// The compact face, for text that is read rather than glanced at: prose, a
+// byte stream, the detail line under a row. Labels, readings and anything you
+// tap stay at TEXT; this is what lets a dense screen hold its content.
+void printSmall(int x, int y, const char* text, int maxChars, uint16_t colour) {
+  printClipped(x, y, text, maxChars, colour, 1);
 }
 
 // Reverse video. The signature graphic of the whole interface: a filled block
 // of one hue with its label knocked out in black. `text` may be null to fill
 // the block and label it separately.
 void slab(int x, int y, int w, int h, const char* text, uint16_t colour,
-          int size = 1) {
-  lcd.fillRect(x, y, w, h, colour);
+          int size = TEXT) {
+  gfx->fillRect(x, y, w, h, colour);
   if (text == nullptr) return;
   int width = trackedWidth(text, size);
   int textX = x + (w - width) / 2;
   if (textX < x + 2) textX = x + 2;
   int maxChars = (w - 4) / trackAdvance(size);
-  tracked(textX, y + (h - CHAR_H * size) / 2, text, COL_BLACK, size, maxChars);
+  tracked(textX, y + (h - CHAR_H * size) / 2, text, inkOn(colour), size, maxChars);
 }
 
 // A slab labelled from the left edge, with an optional right-aligned code.
 // This is how every panel in the film identified itself: mnemonic, then index.
 void slabCoded(int x, int y, int w, int h, const char* label, const char* code,
                uint16_t colour) {
-  lcd.fillRect(x, y, w, h, colour);
-  int top = y + (h - CHAR_H) / 2;
-  if (label != nullptr) tracked(x + 3, top, label, COL_BLACK, 1, (w - 6) / TRACK_ADV);
+  gfx->fillRect(x, y, w, h, colour);
+  int top = y + (h - TEXT_H) / 2;
+  if (label != nullptr) tracked(x + 3, top, label, inkOn(colour), TEXT, (w - 6) / trackAdvance(TEXT));
   if (code != nullptr) {
-    tracked(x + w - 3 - trackedWidth(code), top, code, COL_BLACK, 1, 6);
+    tracked(x + w - 3 - trackedWidth(code), top, code, inkOn(colour), TEXT, 6);
   }
 }
 
-// The inverse of a slab: a black cut-out inset into a bar of colour, with the
-// text in its own hue. Lets a status colour survive on a coloured header.
-void window(int x, int y, int w, int h, const char* text, uint16_t colour) {
-  lcd.fillRect(x, y, w, h, COL_BLACK);
-  if (text == nullptr) return;
-  int width = trackedWidth(text);
-  tracked(x + (w - width) / 2, y + (h - CHAR_H) / 2, text, colour, 1,
-          (w - 2) / TRACK_ADV);
+// A code cell. The mnemonic is knocked out of a block of the hue just wide
+// enough to hold it, and nothing else on that band fills. This is where the
+// chrome's whole brightness budget goes: measured against one dashboard, the
+// solid header, nav and tile bands were 31% of the panel's pixels while the
+// readings they framed were 0.2%, which is the hierarchy upside down. Returns
+// the cell's width so the caller can lay out beside it.
+int codeCell(int x, int y, int h, const char* label, uint16_t colour) {
+  int w = trackedWidth(label) + 6;
+  gfx->fillRect(x, y, w, h, colour);
+  tracked(x + 3, y + (h - TEXT_H) / 2, label, inkOn(colour), TEXT, 8);
+  return w;
+}
+
+// A tile's caption: the mnemonic in white at the left of the card, the index
+// lifted from the card's own colour at the right. The card is the field, so
+// nothing else has to fill -- on the film's panels the code simply sat in the
+// corner of the colour.
+void tileBand(int x, int y, int w, const char* label, const char* code,
+              uint16_t field) {
+  const int top = y + (TILE_BAND_H - TEXT_H) / 2;
+  tracked(x + 4, top, label, inkOn(field), TEXT, 6);
+  tracked(x + w - 4 - trackedWidth(code), top, code, quietOn(field), TEXT, 4);
 }
 
 // Corner ticks rather than a drawn box. Reads as a bounded readout at a
 // quarter of the pixels, and matches how the film framed its data fields.
 void brackets(int x, int y, int w, int h, uint16_t colour, int arm = 6) {
-  lcd.drawFastHLine(x, y, arm, colour);
-  lcd.drawFastVLine(x, y, arm, colour);
-  lcd.drawFastHLine(x + w - arm, y, arm, colour);
-  lcd.drawFastVLine(x + w - 1, y, arm, colour);
-  lcd.drawFastHLine(x, y + h - 1, arm, colour);
-  lcd.drawFastVLine(x, y + h - arm, arm, colour);
-  lcd.drawFastHLine(x + w - arm, y + h - 1, arm, colour);
-  lcd.drawFastVLine(x + w - 1, y + h - arm, arm, colour);
+  gfx->drawFastHLine(x, y, arm, colour);
+  gfx->drawFastVLine(x, y, arm, colour);
+  gfx->drawFastHLine(x + w - arm, y, arm, colour);
+  gfx->drawFastVLine(x + w - 1, y, arm, colour);
+  gfx->drawFastHLine(x, y + h - 1, arm, colour);
+  gfx->drawFastVLine(x, y + h - arm, arm, colour);
+  gfx->drawFastHLine(x + w - arm, y + h - 1, arm, colour);
+  gfx->drawFastVLine(x + w - 1, y + h - arm, arm, colour);
 }
 
 // Discrete meter cells. Unlit cells are the same hue at a fifth brightness,
@@ -168,7 +269,7 @@ void segments(int x, int y, int w, int h, float ratio, uint16_t colour,
   if (lit > count) lit = count;
   uint16_t off = shade(colour, 1, 5);
   for (int i = 0; i < count; ++i) {
-    lcd.fillRect(x + i * stride, y, cell, h, i < lit ? colour : off);
+    gfx->fillRect(x + i * stride, y, cell, h, i < lit ? colour : off);
   }
 }
 
@@ -176,9 +277,9 @@ void segments(int x, int y, int w, int h, float ratio, uint16_t colour,
 // a bright cap read correctly at this size and belong to the same family of
 // shapes as the segment meters.
 void drawTrace(int x, int y, int width, int height, const Series& series,
-               float maximum, uint16_t colour, bool baseline) {
-  lcd.fillRect(x, y, width, height, COL_BLACK);
-  uint16_t body = shade(colour, 2, 5);
+               float maximum, uint16_t cap, uint16_t body, uint16_t ground,
+               bool baseline) {
+  gfx->fillRect(x, y, width, height, ground);
   int columns = width / 2;
   if (columns > HISTORY_POINTS) columns = HISTORY_POINTS;
   if (columns < 1) return;
@@ -193,10 +294,10 @@ void drawTrace(int x, int y, int width, int height, const Series& series,
     if (tall < 1) tall = 1;
     if (tall > height) tall = height;
     int px = x + c * 2;
-    lcd.fillRect(px, y + height - tall, 2, tall, body);
-    lcd.fillRect(px, y + height - tall, 2, 1, colour);
+    gfx->fillRect(px, y + height - tall, 2, tall, body);
+    gfx->fillRect(px, y + height - tall, 2, 1, cap);
   }
-  if (baseline) lcd.drawFastHLine(x, y + height - 1, width, shade(colour, 3, 5));
+  if (baseline) gfx->drawFastHLine(x, y + height - 1, width, body);
 }
 
 // Formats a metric value with its unit into `out`.
@@ -228,7 +329,7 @@ const char* linkLabel() {
 
 uint16_t linkColour() {
   switch (hostLink.state) {
-    case LinkState::LIVE: return COL_GREEN;
+    case LinkState::LIVE: return viewInk();
     case LinkState::STALE: return COL_AMBER;
     case LinkState::LOST: return COL_RED;
     default: return COL_GRID;
@@ -237,21 +338,23 @@ uint16_t linkColour() {
 
 // Each screen owns a hue. The film gave every console its own colour field and
 // it is what makes a glance at the panel enough to know where you are.
-uint16_t viewAccent() {
+// A screen owns one card colour. Blue is a measured load, purple is flow,
+// structure and the things you act on, and green belongs to the port probe
+// alone -- listening rather than reporting, as on the pod's radar film.
+uint16_t viewHue() {
   switch (view) {
-    case View::DASHBOARD:
-    case View::DETAIL: return COL_AMBER;
-    case View::DEVICE_GROUPS_VIEW:
-    case View::DEVICE_LIST: return COL_CYAN;
-    case View::DIAGNOSTICS: return COL_MAGENTA;
-    case View::SELF:
-    case View::HISTORY: return COL_BLUE;
+    case View::DIAGNOSTICS:
     case View::MENU:
-    case View::EVENTS: return COL_GREEN;
-    case View::SETTINGS: return COL_CYAN;
-    case View::PROBE: return COL_YELLOW;
-    default: return COL_PALE;
+    case View::SETTINGS:
+    case View::SCHEMATIC: return COL_PURPLE;
+    case View::PROBE: return COL_GREEN;
+    default: return COL_BLUE;
   }
+}
+
+uint16_t viewInk() {
+  if (view == View::BOOT) return COL_PALE;
+  return glow(viewHue());
 }
 
 // Three-letter panel mnemonics, in the manner of the Discovery's NAV / ATM /
@@ -271,35 +374,37 @@ const char* viewCode() {
     case View::EVENTS: return "EVT";
     case View::SETTINGS: return "COM";
     case View::PROBE: return "PRB";
+    case View::SCHEMATIC: return "SCH";
     default: return "---";
   }
 }
 
-// The header bar: one solid band of the screen's hue with its code and title
-// punched out in black, and the link state in a black window at the right so
-// that green / amber / red survives on a coloured field.
+// The header band: a code cell at the left, the title and the link state
+// drawn in the hue on black, and a rule along the bottom. The solid bar this
+// replaced was 320 x 20 of saturated colour above every screen -- the loudest
+// element on the panel, saying only which screen you were already looking at.
 void drawHeader(const char* title) {
-  uint16_t accent = viewAccent();
-  lcd.fillRect(0, 0, SCREEN_W, HEADER_H, accent);
+  gfx->fillRect(0, 0, SCREEN_W, HEADER_H, COL_BLACK);
+
+  int cell = codeCell(0, 2, HEADER_H - 4, viewCode(), viewHue());
 
   const char* state = reviewingHistory ? "SAVED" : linkLabel();
-  uint16_t stateColour = reviewingHistory ? COL_CYAN : linkColour();
-  int windowW = trackedWidth(state) + 10;
-  window(SCREEN_W - windowW - 3, 3, windowW, HEADER_H - 6, state, stateColour);
+  uint16_t stateColour = reviewingHistory ? shade(viewInk(), 3, 5) : linkColour();
+  tracked(SCREEN_W - 3 - trackedWidth(state), 5, state, stateColour);
 
-  const char* code = viewCode();
-  tracked(5, 6, code, COL_BLACK);
-  int titleX = 5 + trackedWidth(code) + 10;
-  // A short vertical rule separates the mnemonic from the title, as on the
-  // film's panels where the code sat in its own cell.
-  lcd.drawFastVLine(titleX - 6, 4, HEADER_H - 8, COL_BLACK);
-  int room = (SCREEN_W - windowW - 8) - titleX;
-  tracked(titleX, 6, title, COL_BLACK, 1, room / TRACK_ADV);
+  int titleX = cell + 7;
+  int room = (SCREEN_W - LINK_SLOT_W - 4) - titleX;
+  tracked(titleX, 5, title, COL_WHITE, TEXT, room / trackAdvance(TEXT));
+
+  // The rule does the work the solid bar used to: it closes the band off from
+  // the data field at one pixel instead of twenty rows.
+  gfx->drawFastHLine(0, HEADER_H - 2, SCREEN_W, viewInk());
 }
 
 void drawSubtitle(const char* text, uint16_t colour) {
-  lcd.fillRect(0, SUBTITLE_Y - 2, SCREEN_W, 12, COL_BLACK);
-  if (text != nullptr) printClipped(5, SUBTITLE_Y, text, 52, colour);
+  gfx->fillRect(0, SUBTITLE_Y - 2, SCREEN_W, TEXT_H + 4, COL_BLACK);
+  // 20 characters: the pager and the page counter own the right end.
+  if (text != nullptr) printClipped(5, SUBTITLE_Y, text, 40, colour);
 }
 
 // The page counter lives at the right of the subtitle row, so the data field
@@ -309,79 +414,420 @@ void drawPageCounter(int first, int last, int total, const char* suffix) {
   char text[28];
   snprintf(text, sizeof(text), "%d-%d/%d%s", first, last, total,
            suffix != nullptr ? suffix : "");
-  int width = static_cast<int>(strlen(text)) * CHAR_W;
+  int width = static_cast<int>(strlen(text)) * CHAR_W * TEXT;
   printClipped(SCREEN_W - 5 - width, SUBTITLE_Y, text, 26, COL_GRID);
 }
 
-// Four flat colour blocks, edge to edge. Reverse video again: the label is
-// black on the hue, which is what the Discovery's console rows looked like.
+// Four bracketed cells along the bottom edge, labelled in the hue. These
+// used to be flat colour blocks, which put a sixth of the panel's area into
+// four controls that carry no reading at all.
 void drawNav() {
   const char* labels[NAV_COUNT] = {nullptr, nullptr, nullptr, nullptr};
   uint16_t colours[NAV_COUNT] = {COL_PALE, COL_PALE, COL_PALE, COL_PALE};
   uiNavLabels(labels, colours);
-  lcd.fillRect(0, NAV_Y - 2, SCREEN_W, SCREEN_H - NAV_Y + 2, COL_BLACK);
+  gfx->fillRect(0, NAV_Y - 2, SCREEN_W, SCREEN_H - NAV_Y + 2, COL_BLACK);
   for (int i = 0; i < NAV_COUNT; ++i) {
     if (labels[i] == nullptr) continue;
-    slab(navX(i), NAV_Y, NAV_W, NAV_H, labels[i], colours[i]);
+    int nx = navX(i);
+    brackets(nx, NAV_Y, NAV_W, NAV_H, shade(colours[i], 2, 5), 5);
+    int labelW = trackedWidth(labels[i]);
+    tracked(nx + (NAV_W - labelW) / 2, NAV_Y + (NAV_H - TEXT_H) / 2, labels[i],
+            colours[i], TEXT, (NAV_W - 6) / trackAdvance(TEXT));
   }
 }
 
-// A full-width verdict bar. Used where a screen has one overall answer.
+// A full-width verdict bar, which fills only when the verdict is one. Amber
+// and red are states the panel is asserting, so they take the whole band in
+// reverse video; a calm or unmeasured verdict is drawn on black with a rule.
+// Filling it unconditionally meant a healthy machine carried a 320 x 10 bar
+// of near-white across the dashboard for saying that nothing was wrong.
 void drawVerdictBar(int y, const char* text, uint16_t colour) {
-  slab(0, y, SCREEN_W, 10, nullptr, colour);
-  tracked(5, y + 1, text, COL_BLACK, 1, (SCREEN_W - 10) / TRACK_ADV);
+  constexpr int h = TEXT_H + 4;
+  // Amber is a caution, not an assertion: it is ink with a rule, and only a
+  // fault fills the bar. A warning across the whole bottom of a screen was the
+  // loudest object on it.
+  const bool asserting = colour == COL_RED || colour == COL_BRICK;
+  if (asserting) {
+    slab(0, y, SCREEN_W, h, nullptr, colour);
+    tracked(5, y + 2, text, inkOn(colour), TEXT, (SCREEN_W - 10) / trackAdvance(TEXT));
+    return;
+  }
+  gfx->fillRect(0, y, SCREEN_W, h, COL_BLACK);
+  tracked(5, y + 2, text, glow(colour), TEXT, (SCREEN_W - 10) / trackAdvance(TEXT));
+  gfx->drawFastHLine(0, y + h - 1, SCREEN_W, shade(glow(colour), 2, 5));
 }
 
 // ---------------------------------------------------------------- dashboard
 
-constexpr int TILE_W = 104;
-constexpr int TILE_H = 78;
-constexpr int TILE_X[3] = {2, 108, 214};
-constexpr int TILE_Y[2] = {CONTENT_Y, CONTENT_Y + 82};
-constexpr int SUMMARY_Y = 200;
+// Two rows of two between CONTENT_Y and the summary bar. A tile carries a
+// 20 px code band, a reading up to 24 px tall and a 22 px trace; the segment
+// meter it used to have as well was saying what the reading and the trace
+// already say, and it survives on the detail screen where there is room for
+// all three.
+constexpr int TILE_W = 157;
+constexpr int TILE_H = 68;
 
-const Metric kTileMetric[6] = {Metric::CPU,     Metric::MEMORY,  Metric::DISK,
-                               Metric::NETWORK, Metric::DISK_IO, Metric::TEMPERATURE};
-// Panel mnemonics for the six tiles, with their index as the film would have
-// printed it: a code and a number, nothing else.
-const char* kTileCode[6] = {"CPU", "MEM", "STO", "NET", "I/O", "THM"};
-const char* kTileIndex[6] = {"01", "02", "03", "04", "05", "06"};
+// One tile-sized sprite, reused for all six. 104 x 78 x 2 bytes is 16 KB --
+// cheap enough on an ESP32 with no PSRAM, where a full-screen buffer (150 KB)
+// would not fit. Composing a tile off-screen and pushing it in one go removes
+// the black-wipe-then-redraw flash that made the panel flicker at 4 Hz.
+static LGFX_Sprite tileCanvas(&lcd);
+static bool tileCanvasReady = false;
 
-void tileBounds(int index, int& x, int& y) {
-  x = TILE_X[index % 3];
-  y = TILE_Y[index / 3];
+constexpr int TILE_X[2] = {2, 161};
+constexpr int TILE_Y[2] = {CONTENT_Y, CONTENT_Y + TILE_H + 4};
+constexpr int SUMMARY_Y = CONTENT_BOTTOM - TEXT_H - 4;
+
+// Seven panels across two pages of four. At six tiles to a page the type
+// had to stay small to fit; at four there is room for a reading three times
+// the height of the body text, and nothing has to be displaced to make room
+// for the schematic -- every metric still has a tile.
+constexpr int PANEL_COUNT = 7;
+constexpr int TILES_PER_PAGE = 4;
+constexpr int PAGE_COUNT = (PANEL_COUNT + TILES_PER_PAGE - 1) / TILES_PER_PAGE;
+constexpr int SCHEMATIC_PANEL = 0;
+
+const Metric kPanelMetric[PANEL_COUNT] = {
+    Metric::CPU,  // slot 0 draws the schematic; this is what its nav offers
+    Metric::CPU,     Metric::MEMORY,  Metric::DISK,
+    Metric::NETWORK, Metric::TEMPERATURE, Metric::DISK_IO};
+// Panel mnemonics, with the index as the film would have printed it: a code
+// and a number, nothing else.
+const char* kPanelCode[PANEL_COUNT] = {"SCH", "CPU", "MEM", "STO",
+                                       "NET", "THM", "I/O"};
+const char* kPanelIndex[PANEL_COUNT] = {"01", "02", "03", "04", "05", "06", "07"};
+
+int dashboardPage = 0;
+
+// `slot` is the position on the page, 0..3, not the panel it holds.
+void tileBounds(int slot, int& x, int& y) {
+  x = TILE_X[slot % 2];
+  y = TILE_Y[slot / 2];
 }
 
-// The tile's hue is its status, not its identity: a panel that goes solid
-// orange or red is the alert, exactly as the film used it. Identity is carried
-// by the mnemonic, which stays legible in black on every one of those hues.
-uint16_t tileHue(int index) {
-  const Context& context = displayed();
-  Metric metric = kTileMetric[index];
-  float value = metricValue(context.metrics, metric);
-  if (isnan(value)) return COL_GRID;
-  return meterColour(safeRatio(value, metricMaximum(metric)));
+// The panel a page slot shows, or -1 where a page runs short.
+int panelAt(int slot) {
+  int panel = dashboardPage * TILES_PER_PAGE + slot;
+  return panel < PANEL_COUNT ? panel : -1;
 }
 
-void drawTile(int index) {
-  int x, y;
-  tileBounds(index, x, y);
-  Metric metric = kTileMetric[index];
-  const Context& context = displayed();
-  float value = metricValue(context.metrics, metric);
-  float ratio = safeRatio(value, metricMaximum(metric));
-  uint16_t hue = tileHue(index);
+// A card's colour is its role while all is well -- blue for a measured load,
+// purple for flow and for the schematic -- and its status when it is not:
+// amber at caution, brick at critical. The film uses red as the one warm
+// colour, for peril, and it reads because everything around it is cool.
+const uint16_t kPanelField[PANEL_COUNT] = {COL_PURPLE, COL_BLUE, COL_BLUE, COL_BLUE,
+                                           COL_PURPLE, COL_BLUE, COL_PURPLE};
 
-  slabCoded(x, y, TILE_W, 11, kTileCode[index], kTileIndex[index], hue);
+uint16_t tileField(int panel, Level level) {
+  switch (level) {
+    case Level::CAUTION: return COL_AMBER;
+    case Level::CRITICAL: return COL_BRICK;
+    case Level::UNKNOWN: return COL_DIM;  // an unlit panel, not a confident zero
+    default: return kPanelField[panel];
+  }
+}
+
+// ---------------------------------------------------------------- wireframe
+//
+// The Discovery's panels do not only plot numbers; several of them show plain
+// orthographic wireframe schematics of the ship and the pods, turning slowly.
+// That is the piece this panel was missing, and it costs almost nothing: a
+// model is a list of signed bytes.
+//
+// Vertices are int8 in a -100..100 box, so a 20-vertex model is 60 bytes.
+// Projection is orthographic on purpose -- no perspective divide, because the
+// film's displays have none and because it keeps the maths to two multiplies
+// per vertex.
+
+struct Wireframe {
+  const char* label;
+  const int8_t* verts;   // x, y, z triples
+  uint8_t vertCount;
+  const uint8_t* edges;  // index pairs
+  uint8_t edgeCount;
+};
+
+// A box, given as 8 corners and the 12 edges that join them.
+#define BOX_EDGES(o)                                                      \
+  (o) + 0, (o) + 1, (o) + 1, (o) + 2, (o) + 2, (o) + 3, (o) + 3, (o) + 0, \
+  (o) + 4, (o) + 5, (o) + 5, (o) + 6, (o) + 6, (o) + 7, (o) + 7, (o) + 4, \
+  (o) + 0, (o) + 4, (o) + 1, (o) + 5, (o) + 2, (o) + 6, (o) + 3, (o) + 7
+
+// A single-board computer: the board, a port stack at one end, and the pin
+// header along the back edge. This is the La Frite, and near enough every
+// Raspberry Pi too.
+const int8_t kSbcVerts[] PROGMEM = {
+    // board slab
+    -85, -4, -52,  85, -4, -52,  85, -4, 52,  -85, -4, 52,
+    -85,  4, -52,  85,  4, -52,  85,  4, 52,  -85,  4, 52,
+    // port stack, standing on the board at +x
+     40,  4, -34,  86,  4, -34,  86,  4, 6,   40,  4, 6,
+     40, 32, -34,  86, 32, -34,  86, 32, 6,   40, 32, 6,
+    // pin header ridge along the back edge
+    -74,  4, -50,  26,  4, -50,  26,  4, -40, -74,  4, -40,
+    -74, 12, -50,  26, 12, -50,  26, 12, -40, -74, 12, -40,
+};
+const uint8_t kSbcEdges[] PROGMEM = {BOX_EDGES(0), BOX_EDGES(8), BOX_EDGES(16)};
+
+// A tower: a tall case with a front panel line across it.
+const int8_t kTowerVerts[] PROGMEM = {
+    -44, -92, -60, 44, -92, -60, 44, -92, 60, -44, -92, 60,
+    -44,  92, -60, 44,  92, -60, 44,  92, 60, -44,  92, 60,
+    -44,  34,  60, 44,  34,  60, -44, 60,  60, 44,  60,  60,
+};
+const uint8_t kTowerEdges[] PROGMEM = {BOX_EDGES(0), 8, 9, 10, 11, 8, 10, 9, 11};
+
+// A clamshell: base plus a lid hinged open behind it.
+const int8_t kLaptopVerts[] PROGMEM = {
+    -80, -30, -46, 80, -30, -46, 80, -30, 50, -80, -30, 50,
+    -80, -18, -46, 80, -18, -46, 80, -18, 50, -80, -18, 50,
+    -74,  62, -74, 74,  62, -74, 74, -18, -46, -74, -18, -46,
+};
+const uint8_t kLaptopEdges[] PROGMEM = {BOX_EDGES(0), 8, 9, 9, 10, 10, 11, 11, 8};
+
+// The honest answer when the host has not said what it is.
+const int8_t kBoxVerts[] PROGMEM = {
+    -60, -60, -60, 60, -60, -60, 60, -60, 60, -60, -60, 60,
+    -60,  60, -60, 60,  60, -60, 60,  60, 60, -60,  60, 60,
+};
+const uint8_t kBoxEdges[] PROGMEM = {BOX_EDGES(0)};
+
+const Wireframe kWireframes[] = {
+    {"BOARD", kSbcVerts, 24, kSbcEdges, 36},
+    {"TOWER", kTowerVerts, 12, kTowerEdges, 16},
+    {"PORTABLE", kLaptopVerts, 12, kLaptopEdges, 16},
+    {"HOST", kBoxVerts, 8, kBoxEdges, 12},
+};
+
+// Pick a model from whatever the host has told us about itself. A known board
+// gets its own shape; everything else falls back honestly rather than
+// pretending to know.
+const Wireframe& hostWireframe() {
+  const HostInfo& host = displayed().host;
+  // Wide enough for every field at full length plus separators, so the
+  // match is never decided by where the buffer happened to stop.
+  char haystack[NAME_LEN * 3 + 33 + 17 + 8];
+  snprintf(haystack, sizeof(haystack), "%s %s %s %s %s", host.model, host.vendor,
+           host.chassis, host.name, host.platform);
+  for (char* c = haystack; *c != '\0'; ++c) {
+    if (*c >= 'A' && *c <= 'Z') *c = static_cast<char>(*c - 'A' + 'a');
+  }
+  auto has = [&](const char* needle) { return strstr(haystack, needle) != nullptr; };
+
+  if (has("frite") || has("raspberry") || has("libre") || has("odroid") ||
+      has("rock") || has("orange pi") || has("banana") || has("jetson") ||
+      has("beagle")) {
+    return kWireframes[0];
+  }
+  if (has("laptop") || has("notebook") || has("macbook") || has("thinkpad") ||
+      has("latitude") || has("xps") || has("ideapad")) {
+    return kWireframes[2];
+  }
+  if (has("desktop") || has("tower") || has("workstation") || has("optiplex") ||
+      has("poweredge") || has("precision") || has("server")) {
+    return kWireframes[1];
+  }
+  return kWireframes[3];
+}
+
+// Orthographic, one rotation about the vertical and a fixed tilt so the top
+// face reads. No perspective divide: the film's wireframes have none.
+void drawWireframe(int x, int y, int w, int h, const Wireframe& model,
+                   uint16_t colour, float angle) {
+  constexpr float kTilt = 0.42f;  // ~24 degrees, enough to see the top
+  const float cosA = cosf(angle), sinA = sinf(angle);
+  const float cosT = cosf(kTilt), sinT = sinf(kTilt);
+
+  // The widest the model can get as it turns, and the tallest the tilt can
+  // make it. Both are invariant under the rotation, so the model neither
+  // grows nor shrinks as it spins -- it just fits.
+  float radius = 1.0f, height = 1.0f;
+  for (uint8_t v = 0; v < model.vertCount; ++v) {
+    float vx = model.verts[v * 3];
+    float vy = model.verts[v * 3 + 1];
+    float vz = model.verts[v * 3 + 2];
+    float r = sqrtf(vx * vx + vz * vz);
+    if (r > radius) radius = r;
+    float ay = vy < 0 ? -vy : vy;
+    if (ay > height) height = ay;
+  }
+  const float spanX = radius;
+  const float spanY = height * cosT + radius * sinT;
+  const float byWidth = w * 0.46f / spanX;
+  const float byHeight = h * 0.46f / spanY;
+  const float scale = byWidth < byHeight ? byWidth : byHeight;
+  const float cx = x + w * 0.5f, cy = y + h * 0.5f;
+
+  // Hard bound: whatever the projection produces, it stays in this box.
+  gfx->setClipRect(x, y, w, h);
+
+  int16_t px[32];
+  int16_t py[32];
+  const uint8_t count = model.vertCount < 32 ? model.vertCount : 32;
+  for (uint8_t i = 0; i < count; ++i) {
+    const float vx = static_cast<int8_t>(pgm_read_byte(&model.verts[i * 3 + 0]));
+    const float vy = static_cast<int8_t>(pgm_read_byte(&model.verts[i * 3 + 1]));
+    const float vz = static_cast<int8_t>(pgm_read_byte(&model.verts[i * 3 + 2]));
+    const float rx = vx * cosA + vz * sinA;
+    const float rz = vz * cosA - vx * sinA;
+    px[i] = static_cast<int16_t>(cx + rx * scale);
+    py[i] = static_cast<int16_t>(cy - (vy * cosT - rz * sinT) * scale);
+  }
+  for (uint8_t e = 0; e < model.edgeCount; ++e) {
+    const uint8_t a = pgm_read_byte(&model.edges[e * 2 + 0]);
+    const uint8_t b = pgm_read_byte(&model.edges[e * 2 + 1]);
+    if (a >= count || b >= count) continue;
+    gfx->drawLine(px[a], py[a], px[b], py[b], colour);
+  }
+  gfx->clearClipRect();
+}
+
+// Panel 01 is the schematic: it reads first, which is what you want from the
+// thing that says what the machine physically is, and at four tiles to a page
+// it displaces nothing -- every metric still has a panel of its own.
+static float wireframeAngle = 0.0f;
+
+
+
+void drawWireframeTile(int x, int y) {
+  const Wireframe& model = hostWireframe();
+  const uint16_t field = kPanelField[SCHEMATIC_PANEL];
+  gfx->fillRect(x, y, TILE_W, TILE_H, field);
+  tileBand(x, y, TILE_W, "SCH", kPanelIndex[SCHEMATIC_PANEL], field);
+  drawWireframe(x + 2, y + TILE_BAND_H, TILE_W - 4, TILE_H - TILE_BAND_H - 2, model,
+                COL_WHITE, wireframeAngle);
+}
+
+// The schematic's own screen: the same model, six times the area. The field
+// is deliberately not a sprite -- 196 x 156 x 2 is 61 KB and this board has
+// no PSRAM -- so each frame erases the last one edge by edge instead. That is
+// exact, because it is the same projection at the same angle with the same
+// rounding, and it costs two line draws per edge rather than a full wipe.
+constexpr int SCHEMA_X = (SCREEN_W - 200) / 2;
+constexpr int SCHEMA_Y = CONTENT_Y + 2;
+constexpr int SCHEMA_W = 200;
+constexpr int SCHEMA_H = 100;
+constexpr int FACT_Y = SCHEMA_Y + SCHEMA_H + 4;
+constexpr int FACT_STEP = 18;
+
+static float schematicAngle = 0.0f;
+static float schematicShown = NAN;
+static const Wireframe* schematicModel = nullptr;
+
+void drawSchematicModel() {
+  const Wireframe& model = hostWireframe();
+  if (&model != schematicModel) {
+    // A different machine answered: last frame's edges belong to a model we
+    // no longer have, so there is nothing of ours to erase.
+    gfx->fillRect(SCHEMA_X, SCHEMA_Y, SCHEMA_W, SCHEMA_H, kPanelField[SCHEMATIC_PANEL]);
+    schematicModel = &model;
+    schematicShown = NAN;
+  } else if (!isnan(schematicShown)) {
+    drawWireframe(SCHEMA_X, SCHEMA_Y, SCHEMA_W, SCHEMA_H, model,
+                  kPanelField[SCHEMATIC_PANEL], schematicShown);
+  }
+  drawWireframe(SCHEMA_X, SCHEMA_Y, SCHEMA_W, SCHEMA_H, model, COL_WHITE,
+                schematicAngle);
+  schematicShown = schematicAngle;
+}
+
+// One fact to a line, full width. Stacked beside the model instead, a value
+// got nine characters before the tilde, which is no use on the one screen
+// whose job is to say what the machine is.
+void drawFact(int y, const char* code, const char* value) {
+  if (value == nullptr || value[0] == 0) value = "UNREPORTED";
+  tracked(4, y, code, viewInk(), TEXT, 5);
+  printClipped(4 + 5 * trackAdvance(TEXT), y, value, 42, COL_PALE);
+}
+
+void renderSchematic() {
+  const Context& context = displayed();
+  const HostInfo& host = context.host;
+  const Wireframe& model = hostWireframe();
+
+  drawHeader("SCHEMATIC");
+  char line[48];
+  snprintf(line, sizeof(line), "%s  %u EDGES", model.label,
+           static_cast<unsigned>(model.edgeCount / 2));
+  drawSubtitle(host.valid ? line : "NO HOST REPORTING",
+               host.valid ? viewInk() : COL_GRID);
+
+  gfx->fillRect(SCHEMA_X, SCHEMA_Y, SCHEMA_W, SCHEMA_H, kPanelField[SCHEMATIC_PANEL]);
+  // renderCurrentView only runs after the field has been cleared, so there
+  // is no previous frame to erase.
+  schematicModel = &model;
+  schematicShown = NAN;
+  drawSchematicModel();
+
+  drawFact(FACT_Y, "MAKE", host.vendor);
+  drawFact(FACT_Y + FACT_STEP, "MODL", host.model);
+  drawFact(FACT_Y + FACT_STEP * 2, "FORM", host.chassis);
+  drawNav();
+}
+
+
+void drawTileInto(int x, int y, int panel) {
+  Metric metric = kPanelMetric[panel];
+  const Context& context = displayed();
+  const Series& series = context.series[static_cast<int>(metric)];
+  float value = metricValue(context.metrics, metric);
+  // The level is deliberately not the ratio the trace is drawn against:
+  // they are the same number for CPU, memory, storage and temperature, and
+  // must not be for throughput, which is scaled to its own peak.
+  Level level = isnan(value)             ? Level::UNKNOWN
+                : !metricHasCeiling(metric) ? Level::CALM
+                : meterLevel(safeRatio(value, metricMaximum(metric)));
+
+  // The card is the field and its ink is white, or black on the light amber.
+  const uint16_t field = tileField(panel, level);
+  const uint16_t ink = inkOn(field);
+  gfx->fillRect(x, y, TILE_W, TILE_H, field);
+  // Brick alone is one step from amber, and this is the one state that must
+  // not be mistaken for anything else, so it also takes a white frame.
+  if (level == Level::CRITICAL) gfx->drawRect(x, y, TILE_W, TILE_H, COL_WHITE);
+
+  tileBand(x, y, TILE_W, kPanelCode[panel], kPanelIndex[panel], field);
 
   char text[16];
   metricText(text, sizeof(text), context.metrics, metric);
-  lcd.fillRect(x, y + 12, TILE_W, 19, COL_BLACK);
-  tracked(x + 3, y + 14, text, isnan(value) ? COL_GRID : COL_PALE, 2, 7);
+  int size = fittingSize(text, TILE_W - 8, 3);
+  tracked(x + 4, y + TILE_BAND_H + 2 + (24 - CHAR_H * size) / 2, text,
+          isnan(value) ? COL_GRID : ink, size, 8);
 
-  segments(x + 2, y + 33, TILE_W - 4, 8, ratio, hue, 10);
-  drawTrace(x + 2, y + 44, TILE_W - 4, 32, context.series[static_cast<int>(metric)],
-            metricMaximum(metric), hue, true);
+  drawTrace(x + 2, y + TILE_BAND_H + 28, TILE_W - 4, TILE_H - TILE_BAND_H - 30,
+            series, metricScale(metric, series, value), ink, quietOn(field), field,
+            true);
+}
+
+void drawTile(int slot) {
+  int x, y;
+  tileBounds(slot, x, y);
+  int panel = panelAt(slot);
+  if (panel < 0) {
+    // A short page leaves its last slot empty rather than padding it with
+    // something to look at.
+    gfx->fillRect(x, y, TILE_W, TILE_H, COL_BLACK);
+    return;
+  }
+  const bool schematic = panel == SCHEMATIC_PANEL;
+
+  // Compose off-screen where we can, so the tile appears in one write rather
+  // than as a wipe followed by a redraw.
+  if (tileCanvasReady) {
+    gfx = &tileCanvas;
+    tileCanvas.fillScreen(COL_BLACK);
+    if (schematic) drawWireframeTile(0, 0);
+    else drawTileInto(0, 0, panel);
+    gfx = &lcd;
+    tileCanvas.pushSprite(&lcd, x, y);
+    return;
+  }
+  if (schematic) {
+    gfx->fillRect(x, y, TILE_W, TILE_H, COL_BLACK);
+    drawWireframeTile(x, y);
+  } else {
+    drawTileInto(x, y, panel);
+  }
 }
 
 void dashboardSubtitle(char* out, size_t size) {
@@ -406,24 +852,34 @@ void dashboardSubtitle(char* out, size_t size) {
   else snprintf(out, size, "%s", host.name);
 }
 
+// The page indicator, right of the subtitle row: a filled cell, because it
+// is the one control up here and reverse video is how this panel says so.
+void drawPager() {
+  char text[8];
+  snprintf(text, sizeof(text), "%d/%d", (dashboardPage + 1) % 10, PAGE_COUNT % 10);
+  int w = trackedWidth(text) + 6;
+  slab(SCREEN_W - w, SUBTITLE_Y - 2, w, TEXT_H + 2, text, viewHue());
+}
+
 void drawDashboardSummary() {
   const Context& context = displayed();
   const Diagnostics& diagnostics = context.diagnostics;
   int devices = totalDevices(context);
   char text[56];
+  // 22 characters is the whole band at body size, so the words go and the
+  // counts stay: they are the reading, PASS and WARN were the label.
   if (diagnostics.valid) {
-    snprintf(text, sizeof(text), "%d DEV   %u PASS   %u WARN   %u FAIL", devices,
-             static_cast<unsigned>(diagnostics.passed),
+    snprintf(text, sizeof(text), "%d DEV %u WARN %u FAIL", devices,
              static_cast<unsigned>(diagnostics.warned),
              static_cast<unsigned>(diagnostics.failed));
   } else if (devices > 0) {
-    snprintf(text, sizeof(text), "%d DEV   DIAGNOSTIC PENDING", devices);
+    snprintf(text, sizeof(text), "%d DEV  DGN PENDING", devices);
   } else {
     snprintf(text, sizeof(text), "AWAITING INVENTORY");
   }
   uint16_t colour = diagnostics.failed > 0   ? COL_RED
                     : diagnostics.warned > 0 ? COL_AMBER
-                    : diagnostics.valid      ? COL_GREEN
+                    : diagnostics.valid      ? COL_PALE
                                              : COL_GRID;
   drawVerdictBar(SUMMARY_Y, text, colour);
 }
@@ -431,29 +887,30 @@ void drawDashboardSummary() {
 void renderDashboard() {
   char subtitle[96];
   dashboardSubtitle(subtitle, sizeof(subtitle));
-  drawHeader("SYSTEM INSPECTOR");
+  drawHeader("SYSTEM");
   drawSubtitle(subtitle, displayed().healthCount > 0 ? COL_AMBER
-               : uiProbeOffered()                    ? COL_YELLOW
+               : uiProbeOffered()                    ? COL_GREEN
                                                      : COL_PALE);
-  for (int i = 0; i < 6; ++i) drawTile(i);
+  drawPager();
+  for (int i = 0; i < TILES_PER_PAGE; ++i) drawTile(i);
   drawDashboardSummary();
   drawNav();
 }
 
 void refreshDashboard() {
-  for (int i = 0; i < 6; ++i) drawTile(i);
+  for (int i = 0; i < TILES_PER_PAGE; ++i) drawTile(i);
   char subtitle[96];
   dashboardSubtitle(subtitle, sizeof(subtitle));
   drawSubtitle(subtitle, displayed().healthCount > 0 ? COL_AMBER
-               : uiProbeOffered()                    ? COL_YELLOW
+               : uiProbeOffered()                    ? COL_GREEN
                                                      : COL_PALE);
+  drawPager();
   drawDashboardSummary();
-  // The link window changes without any record arriving, so repaint it too.
+  // The link state changes without any record arriving, so repaint it too.
   const char* state = reviewingHistory ? "SAVED" : linkLabel();
-  uint16_t colour = reviewingHistory ? COL_CYAN : linkColour();
-  int windowW = trackedWidth(state) + 10;
-  lcd.fillRect(SCREEN_W - windowW - 3, 0, windowW + 3, HEADER_H, viewAccent());
-  window(SCREEN_W - windowW - 3, 3, windowW, HEADER_H - 6, state, colour);
+  uint16_t colour = reviewingHistory ? shade(viewInk(), 3, 5) : linkColour();
+  gfx->fillRect(SCREEN_W - LINK_SLOT_W, 2, LINK_SLOT_W, HEADER_H - 4, COL_BLACK);
+  tracked(SCREEN_W - 3 - trackedWidth(state), 5, state, colour);
 }
 
 // ------------------------------------------------------------------- detail
@@ -476,33 +933,48 @@ void renderDetail() {
   drawHeader(metricLabel(selectedMetric));
   drawSubtitle(context.host.valid ? context.host.name : "NO HOST", COL_PALE);
 
-  float maximum = metricMaximum(selectedMetric);
-  float value = metricValue(context.metrics, selectedMetric);
-  float ratio = safeRatio(value, maximum);
-  uint16_t hue = isnan(value) ? COL_GRID : meterColour(ratio);
   const Series& series = context.series[static_cast<int>(selectedMetric)];
+  float value = metricValue(context.metrics, selectedMetric);
+  const bool ceiling = metricHasCeiling(selectedMetric);
+  float maximum = metricScale(selectedMetric, series, value);
+  float ratio = safeRatio(value, maximum);
+  uint16_t hue = isnan(value) ? COL_GRID
+                 : !ceiling   ? COL_PURPLE
+                 : meterColour(safeRatio(value, metricMaximum(selectedMetric)));
 
   // The reading, large, with its mnemonic above it in its own cell.
-  slabCoded(4, CONTENT_Y, 140, 11, metricCode(selectedMetric),
+  slabCoded(4, CONTENT_Y, 140, TILE_BAND_H, metricCode(selectedMetric),
             metricUnit(selectedMetric), hue);
   char text[16];
   metricText(text, sizeof(text), context.metrics, selectedMetric);
-  tracked(6, CONTENT_Y + 16, text, isnan(value) ? COL_GRID : COL_PALE, 3, 6);
+  int size = fittingSize(text, 136, 4);
+  tracked(6, CONTENT_Y + TILE_BAND_H + 4, text,
+          isnan(value) ? COL_GRID : COL_WHITE, size, 8);
 
-  segments(152, CONTENT_Y + 2, 164, 38, ratio, hue, 16);
-  brackets(150, CONTENT_Y, 168, 42, shade(hue, 3, 5), 7);
+  segments(152, CONTENT_Y + 2, 164, 38, ratio, glow(hue), 16);
+  brackets(150, CONTENT_Y, 168, 42, shade(glow(hue), 3, 5), 7);
 
-  drawTrace(4, CONTENT_Y + 50, 312, 86, series, maximum, hue, true);
+  drawTrace(4, CONTENT_Y + 56, 312, 52, series, maximum, glow(hue),
+            shade(glow(hue), 2, 5), COL_BLACK, true);
 
   float low, average, high;
   char line[72];
-  if (series.stats(low, average, high)) {
-    snprintf(line, sizeof(line), "LOW %.1f    AVG %.1f    HIGH %.1f", low, average,
-             high);
+  if (series.stats(low, average, high) && !ceiling) {
+    // Raw bytes per second here printed LOW 104857.6, which is a number no
+    // one reads. Throughput gets the same units as the reading above it.
+    char lo[12], av[12], hi[12];
+    formatBytes(lo, sizeof(lo), low);
+    formatBytes(av, sizeof(av), average);
+    formatBytes(hi, sizeof(hi), high);
+    // 22 characters is the whole bar at body size: the average and the peak
+    // are the two that matter for a link, and the floor is nearly always zero.
+    snprintf(line, sizeof(line), "AVG %s  MAX %s", av, hi);
+  } else if (series.stats(low, average, high)) {
+    snprintf(line, sizeof(line), "MIN %.0f AVG %.0f MAX %.0f", low, average, high);
   } else {
     snprintf(line, sizeof(line), "NO SAMPLES YET");
   }
-  drawVerdictBar(CONTENT_Y + 142, line, hue);
+  drawVerdictBar(CONTENT_Y + 114, line, hue);
 
   const Metrics& metrics = context.metrics;
   char a[12];
@@ -512,30 +984,29 @@ void renderDetail() {
     case Metric::NETWORK:
       formatBytes(a, sizeof(a), metrics.rx);
       formatBytes(b, sizeof(b), metrics.tx);
-      snprintf(line, sizeof(line), "RX %s/s    TX %s/s", a, b);
+      snprintf(line, sizeof(line), "RX %s TX %s", a, b);
       break;
     case Metric::DISK_IO:
       formatBytes(a, sizeof(a), metrics.diskRead);
       formatBytes(b, sizeof(b), metrics.diskWrite);
-      snprintf(line, sizeof(line), "READ %s/s    WRITE %s/s", a, b);
+      snprintf(line, sizeof(line), "RD %s WR %s", a, b);
       break;
     case Metric::MEMORY:
       formatBytes(a, sizeof(a), metrics.memUsed);
       formatBytes(b, sizeof(b), metrics.memTotal);
-      snprintf(line, sizeof(line), "%s OF %s    SWAP %.0f%%", a, b,
+      snprintf(line, sizeof(line), "%s/%s SWAP %.0f%%", a, b,
                isnan(metrics.swap) ? 0.0f : metrics.swap);
       break;
     case Metric::DISK:
       formatBytes(a, sizeof(a), metrics.diskUsed);
       formatBytes(b, sizeof(b), metrics.diskTotal);
-      snprintf(line, sizeof(line), "%s OF %s USED", a, b);
+      snprintf(line, sizeof(line), "%s/%s USED", a, b);
       break;
     case Metric::CPU:
       if (!isnan(metrics.load) || !isnan(metrics.freq)) {
-        snprintf(line, sizeof(line), "LOAD %.2f    %.0f MHZ    %ld PROC",
+        snprintf(line, sizeof(line), "LOAD %.2f %.0fMHZ",
                  isnan(metrics.load) ? 0.0f : metrics.load,
-                 isnan(metrics.freq) ? 0.0f : metrics.freq,
-                 static_cast<long>(metrics.processes));
+                 isnan(metrics.freq) ? 0.0f : metrics.freq);
       }
       break;
     case Metric::BATTERY:
@@ -545,7 +1016,7 @@ void renderDetail() {
     default:
       break;
   }
-  if (line[0] != '\0') printClipped(5, CONTENT_Y + 158, line, 52, COL_CYAN);
+  if (line[0] != '\0') printClipped(5, CONTENT_Y + 138, line, 52, COL_PALE);
   drawNav();
 }
 
@@ -569,18 +1040,18 @@ DeviceStatus worstStatus(const DeviceGroup& group) {
 // aligned count in a black window. No boxes -- the tab and the rule carry it.
 void drawListRow(int y, int height, uint16_t tab, const char* label,
                  const char* right, uint16_t rightColour, bool trackLabel) {
-  lcd.fillRect(4, y, 5, height - 4, tab);
+  gfx->fillRect(4, y, 5, height - 4, tab);
   if (trackLabel) {
-    tracked(15, y + (height - 4 - CHAR_H) / 2, label, COL_PALE, 1, 33);
+    tracked(15, y + (height - 4 - TEXT_H) / 2, label, COL_PALE, TEXT, 33);
   } else {
-    printClipped(15, y + (height - 4 - CHAR_H) / 2, label, 48, COL_PALE);
+    printClipped(15, y + (height - 4 - TEXT_H) / 2, label, 48, COL_PALE);
   }
   if (right != nullptr) {
     int width = trackedWidth(right);
-    tracked(SCREEN_W - 6 - width, y + (height - 4 - CHAR_H) / 2, right, rightColour,
+    tracked(SCREEN_W - 6 - width, y + (height - 4 - TEXT_H) / 2, right, rightColour,
             1, 8);
   }
-  lcd.drawFastHLine(4, y + height - 3, SCREEN_W - 8, shade(viewAccent(), 1, 4));
+  gfx->drawFastHLine(4, y + height - 3, SCREEN_W - 8, shade(viewInk(), 1, 4));
 }
 
 void renderDeviceGroups() {
@@ -597,8 +1068,8 @@ void renderDeviceGroups() {
     if (context.groups[i].count > 0) indices[available++] = i;
   }
   if (available == 0) {
-    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, COL_AMBER);
-    tracked(14, CONTENT_Y + 16, "NO INVENTORY - TAP RESCAN", COL_AMBER, 1, 36);
+    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, viewInk());
+    tracked(14, CONTENT_Y + 16, "NO INVENTORY YET", viewInk(), TEXT, 36);
     drawNav();
     return;
   }
@@ -610,7 +1081,7 @@ void renderDeviceGroups() {
     char count[8];
     snprintf(count, sizeof(count), "%u", static_cast<unsigned>(group.count));
     drawListRow(CONTENT_Y + row * ROW_H, ROW_H, deviceStatusColour(worstStatus(group)),
-                group.title, count, COL_CYAN, true);
+                group.title, count, viewInk(), true);
   }
   drawPageCounter(scrollOffset + 1, min(scrollOffset + rows, available), available,
                   nullptr);
@@ -642,12 +1113,12 @@ void renderDeviceList() {
     if (item >= group.count) break;
     const Device& device = group.items[item];
     int y = CONTENT_Y + row * DEVICE_ROW_H;
-    lcd.fillRect(4, y, 5, DEVICE_ROW_H - 5, deviceStatusColour(device.status));
+    gfx->fillRect(4, y, 5, DEVICE_ROW_H - 5, deviceStatusColour(device.status));
     // Device names and bus details are data, not labels: left untracked so a
     // 40-character descriptor still fits across the panel.
-    printClipped(15, y + 2, device.name, 50, COL_PALE);
-    printClipped(15, y + 12, device.detail, 50, COL_MUTED);
-    lcd.drawFastHLine(4, y + DEVICE_ROW_H - 3, SCREEN_W - 8, shade(COL_CYAN, 1, 4));
+    printClipped(15, y + 1, device.name, 50, COL_WHITE);
+    printSmall(15, y + 20, device.detail, 50, COL_MUTED);
+    gfx->drawFastHLine(4, y + DEVICE_ROW_H - 3, SCREEN_W - 8, shade(viewInk(), 1, 4));
   }
   drawPageCounter(scrollOffset + 1,
                   min(scrollOffset + rows, static_cast<int>(group.count)),
@@ -674,42 +1145,42 @@ void renderDiagnostics() {
   drawHeader("DIAGNOSTIC");
 
   if (!diagnostics.valid) {
-    drawSubtitle("NO SWEEP YET", COL_AMBER);
-    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, COL_AMBER);
-    tracked(14, CONTENT_Y + 16, "TAP RUN TO SWEEP HOST", COL_AMBER, 1, 36);
+    drawSubtitle("NO SWEEP YET", viewInk());
+    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, viewInk());
+    tracked(14, CONTENT_Y + 16, "TAP RUN TO SWEEP", viewInk(), TEXT, 36);
     drawNav();
     return;
   }
 
   char subtitle[64];
-  snprintf(subtitle, sizeof(subtitle), "%u PASS  %u WARN  %u FAIL  %u SKIP",
+  snprintf(subtitle, sizeof(subtitle), "%u OK %u WARN %u FAIL",
            static_cast<unsigned>(diagnostics.passed),
            static_cast<unsigned>(diagnostics.warned),
-           static_cast<unsigned>(diagnostics.failed),
-           static_cast<unsigned>(diagnostics.skipped));
+           static_cast<unsigned>(diagnostics.failed));
   drawSubtitle(subtitle, COL_PALE);
 
   // The verdict, as a solid bar: score on the left, verdict knocked out right.
-  uint16_t verdictColour = diagnostics.failed > 0   ? COL_RED
+  uint16_t verdictColour = diagnostics.failed > 0   ? COL_BRICK
                            : diagnostics.warned > 0 ? COL_AMBER
-                                                    : COL_GREEN;
+                                                    : viewHue();
   char verdict[40];
   snprintf(verdict, sizeof(verdict), "SCORE %d", diagnostics.score);
-  slab(4, CONTENT_Y, SCREEN_W - 8, 12, nullptr, verdictColour);
-  tracked(8, CONTENT_Y + 2, verdict, COL_BLACK, 1, 14);
+  slab(4, CONTENT_Y, SCREEN_W - 8, TEXT_H + 4, nullptr, verdictColour);
+  tracked(8, CONTENT_Y + 2, verdict, inkOn(verdictColour), TEXT, 14);
   char upper[12];
   snprintf(upper, sizeof(upper), "%s", diagnostics.verdict);
   for (char* p = upper; *p != '\0'; ++p) {
     if (*p >= 'a' && *p <= 'z') *p = static_cast<char>(*p - 'a' + 'A');
   }
-  tracked(SCREEN_W - 12 - trackedWidth(upper), CONTENT_Y + 2, upper, COL_BLACK, 1, 8);
+  tracked(SCREEN_W - 12 - trackedWidth(upper), CONTENT_Y + 2, upper,
+          inkOn(verdictColour), TEXT, 8);
 
   int indices[MAX_CHECKS];
   int available = visibleChecks(diagnostics, indices);
   int top = uiListTop();
   int rows = uiRowsPerPage(CHECK_ROW_H);
   if (available == 0) {
-    tracked(14, top + 12, "NOTHING TO WORRY ABOUT", COL_GREEN, 1, 36);
+    tracked(14, top + 12, "ALL CLEAR", COL_PALE, TEXT, 36);
     drawNav();
     return;
   }
@@ -719,10 +1190,10 @@ void renderDiagnostics() {
     const Check& entry = diagnostics.items[indices[item]];
     int y = top + row * CHECK_ROW_H;
     uint16_t colour = checkStatusColour(entry.status);
-    slab(4, y, 38, 11, checkStatusLabel(entry.status), colour);
-    printClipped(48, y + 2, entry.title, 44, COL_PALE);
-    printClipped(48, y + 12, entry.detail, 44, COL_MUTED);
-    lcd.drawFastHLine(4, y + CHECK_ROW_H - 3, SCREEN_W - 8, shade(COL_MAGENTA, 1, 4));
+    slab(4, y, 62, TEXT_H + 2, checkStatusLabel(entry.status), colour);
+    printClipped(72, y + 1, entry.title, 40, COL_WHITE);
+    printSmall(72, y + 20, entry.detail, 41, COL_MUTED);
+    gfx->drawFastHLine(4, y + CHECK_ROW_H - 3, SCREEN_W - 8, shade(viewInk(), 1, 4));
   }
   drawPageCounter(scrollOffset + 1, min(scrollOffset + rows, available), available,
                   problemsOnly ? " ISS" : nullptr);
@@ -732,20 +1203,24 @@ void renderDiagnostics() {
 // --------------------------------------------------------------------- self
 
 // A section heading inside a dense readout: a thin slab, label knocked out.
-int sectionSlab(int y, const char* label, uint16_t colour) {
-  slab(4, y, SCREEN_W - 8, 10, nullptr, colour);
-  tracked(7, y + 1, label, COL_BLACK, 1, 20);
-  return y + 12;
+// `size` exists for the SELF screen alone. Everything else on the panel
+// stepped up to TEXT; that screen is a dense reference dump of eighteen
+// lines, and at body size it would need three pages of scrolling to say
+// what it now says at a glance. It keeps the compact face on purpose.
+int sectionSlab(int y, const char* label, uint16_t colour, int size = TEXT) {
+  const int h = CHAR_H * size + 2;
+  slab(4, y, SCREEN_W - 8, h, nullptr, colour);
+  tracked(7, y + 1, label, inkOn(colour), size, 20);
+  return y + h + 2;
 }
 
 void renderSelf() {
   refreshSelfReport();
   char subtitle[72];
-  snprintf(subtitle, sizeof(subtitle), "%s REV%u / %u CORES / %u MHZ", selfReport.chip,
-           static_cast<unsigned>(selfReport.revision),
+  snprintf(subtitle, sizeof(subtitle), "%s %uC %uM", selfReport.chip,
            static_cast<unsigned>(selfReport.cores),
            static_cast<unsigned>(selfReport.cpuMHz));
-  drawHeader("THIS DISPLAY");
+  drawHeader("DISPLAY");
   drawSubtitle(subtitle, COL_PALE);
 
   char line[80];
@@ -754,66 +1229,80 @@ void renderSelf() {
   char c[12];
   int y = CONTENT_Y;
 
-  y = sectionSlab(y, "SILICON", COL_BLUE);
+  y = sectionSlab(y, "SILICON", viewHue());
   formatBytes(a, sizeof(a), static_cast<float>(selfReport.flashBytes));
   formatBytes(b, sizeof(b), static_cast<float>(selfReport.psramBytes));
   snprintf(line, sizeof(line), "FLASH %s   PSRAM %s", a,
            selfReport.psramBytes ? b : "none");
-  printClipped(7, y, line, 52, COL_PALE);
-  y += 10;
+  printClipped(7, y, line, 52, COL_PALE, 1);
+  y += 9;
   snprintf(line, sizeof(line), "MAC %s   SDK %s", selfReport.mac, selfReport.sdk);
-  printClipped(7, y, line, 52, COL_MUTED);
-  y += 10;
+  printClipped(7, y, line, 52, COL_MUTED, 1);
+  y += 9;
   snprintf(line, sizeof(line), "LAST RESET %s", selfReport.resetReason);
-  printClipped(7, y, line, 52, COL_MUTED);
-  y += 12;
+  printClipped(7, y, line, 52, COL_MUTED, 1);
+  y += 9;
+  // An instrument for identifying hardware should be able to say what its
+  // own panel is. It also settles the only question a photograph cannot: if
+  // this reads 320x240 and a strip of glass is still dark, the dead band is
+  // the controller's visible-area offset, not the layout.
+  snprintf(line, sizeof(line), "PANEL %s %dx%d  BUFFER %s",
+#if defined(CYD_PANEL_ST7789) && CYD_PANEL_ST7789
+           "ST7789",
+#else
+           "ILI9341",
+#endif
+           static_cast<int>(lcd.width()), static_cast<int>(lcd.height()),
+           tileCanvasReady ? "on" : "direct");
+  printClipped(7, y, line, 52, COL_MUTED, 1);
+  y += 11;
 
-  y = sectionSlab(y, "MEMORY", COL_BLUE);
+  y = sectionSlab(y, "MEMORY", viewHue());
   formatBytes(a, sizeof(a), static_cast<float>(selfReport.heapFree));
   formatBytes(b, sizeof(b), static_cast<float>(selfReport.heapTotal));
   formatBytes(c, sizeof(c), static_cast<float>(selfReport.heapLargestBlock));
   snprintf(line, sizeof(line), "HEAP %s of %s, block %s", a, b, c);
-  printClipped(7, y, line, 52, selfReport.heapFree < 40000 ? COL_AMBER : COL_PALE);
-  y += 10;
+  printClipped(7, y, line, 52, selfReport.heapFree < 40000 ? COL_AMBER : COL_PALE, 1);
+  y += 9;
   formatBytes(a, sizeof(a), static_cast<float>(selfReport.sketchUsed));
   formatBytes(b, sizeof(b), static_cast<float>(selfReport.sketchFree));
   snprintf(line, sizeof(line), "SKETCH %s used, %s free", a, b);
-  printClipped(7, y, line, 52, COL_PALE);
-  y += 12;
+  printClipped(7, y, line, 52, COL_PALE, 1);
+  y += 11;
 
-  y = sectionSlab(y, "STORAGE / LINK", COL_BLUE);
+  y = sectionSlab(y, "STORAGE / LINK", viewHue());
   if (selfReport.sdPresent) {
     formatBytes(a, sizeof(a), static_cast<float>(selfReport.sdBytes));
     formatBytes(b, sizeof(b), static_cast<float>(selfReport.sdUsedBytes));
     snprintf(line, sizeof(line), "SD %s card %s, %s used", selfReport.sdType, a, b);
-    printClipped(7, y, line, 52, COL_GREEN);
+    printClipped(7, y, line, 52, COL_PALE, 1);
   } else {
     printClipped(7, y, "SD  not present - logging disabled", 52, COL_AMBER);
   }
-  y += 10;
+  y += 9;
   formatBytes(a, sizeof(a), static_cast<float>(hostLink.bytes));
   snprintf(line, sizeof(line), "%s v%u  %lu snap  %lu bad  %s", linkLabel(),
            static_cast<unsigned>(hostLink.protocolVersion),
            static_cast<unsigned long>(hostLink.snapshots),
            static_cast<unsigned long>(hostLink.parseErrors), a);
   printClipped(7, y, line, 52, linkColour());
-  y += 12;
+  y += 11;
 
-  y = sectionSlab(y, "I2C BUS", COL_BLUE);
+  y = sectionSlab(y, "I2C BUS", viewHue());
   if (!selfReport.i2cScanned) {
     snprintf(line, sizeof(line), "TAP SCAN TO PROBE GPIO%d/%d", PIN_I2C_SDA,
              PIN_I2C_SCL);
-    printClipped(7, y, line, 52, COL_CYAN);
+    printClipped(7, y, line, 52, COL_PALE, 1);
   } else if (selfReport.i2cCount == 0) {
     snprintf(line, sizeof(line), "nothing answered on GPIO%d/%d", PIN_I2C_SDA,
              PIN_I2C_SCL);
-    printClipped(7, y, line, 52, COL_MUTED);
+    printClipped(7, y, line, 52, COL_MUTED, 1);
   } else {
     for (int i = 0; i < selfReport.i2cCount && i < 3 && y < CONTENT_BOTTOM - 8; ++i) {
       snprintf(line, sizeof(line), "0x%02X  %s", selfReport.i2c[i].address,
                selfReport.i2c[i].guess);
-      printClipped(7, y, line, 52, COL_PALE);
-      y += 10;
+      printClipped(7, y, line, 52, COL_PALE, 1);
+      y += 9;
     }
   }
   drawNav();
@@ -823,17 +1312,17 @@ void renderSelf() {
 
 void renderHistory() {
   drawHeader("SESSIONS");
-  drawSubtitle(sdReady ? "TAP A CAPTURE TO REPLAY IT" : "NO MICROSD CARD",
+  drawSubtitle(sdReady ? "TAP A CAPTURE" : "NO MICROSD CARD",
                sdReady ? COL_PALE : COL_AMBER);
   if (!sdReady) {
-    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, COL_AMBER);
-    tracked(14, CONTENT_Y + 16, "INSERT A FAT32 CARD", COL_AMBER, 1, 36);
+    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, viewInk());
+    tracked(14, CONTENT_Y + 16, "INSERT A FAT32 CARD", viewInk(), TEXT, 36);
     drawNav();
     return;
   }
   if (sessionCount == 0) {
-    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, COL_BLUE);
-    tracked(14, CONTENT_Y + 16, "NO SAVED SESSIONS YET", COL_PALE, 1, 36);
+    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, viewInk());
+    tracked(14, CONTENT_Y + 16, "NO SESSIONS YET", COL_PALE, TEXT, 36);
     drawNav();
     return;
   }
@@ -841,7 +1330,7 @@ void renderHistory() {
   for (int row = 0; row < rows; ++row) {
     int item = scrollOffset + row;
     if (item >= sessionCount) break;
-    drawListRow(CONTENT_Y + row * ROW_H, ROW_H, COL_BLUE, sessionFiles[item], nullptr,
+    drawListRow(CONTENT_Y + row * ROW_H, ROW_H, viewHue(), sessionFiles[item], nullptr,
                 COL_PALE, false);
   }
   drawPageCounter(scrollOffset + 1, min(scrollOffset + rows, sessionCount),
@@ -861,28 +1350,26 @@ constexpr int MENU_ROWS = sizeof(kMenuRows) / sizeof(kMenuRows[0]);
 // The menu is six solid blocks of colour. Of everything on the panel this is
 // the most direct quotation of the film's consoles -- and it also happens to
 // be the largest, most forgiving touch target the screen can offer.
+
 void renderMenu() {
   drawHeader("COMMAND");
-  drawSubtitle("ASK THE HOST FOR A FRESH SCAN", COL_PALE);
+  drawSubtitle("ASK HOST TO RESCAN", COL_PALE);
   for (int row = 0; row < MENU_ROWS; ++row) {
     int y = CONTENT_Y + row * ROW_H;
-    bool enabled = true;
-    if (row == 6) enabled = reviewingHistory;
-    if (row <= 1)
-      enabled = hostLink.state == LinkState::LIVE || hostLink.state == LinkState::STALE;
+    const bool enabled = uiMenuRowEnabled(row);
     if (enabled) {
       // The probe is the one command that is most useful when nothing else
       // works, so it keeps its own colour and is never greyed out.
       slabCoded(4, y, SCREEN_W - 8, ROW_H - 4, kMenuRows[row], kMenuCodes[row],
-                row == 2 ? COL_YELLOW : COL_GREEN);
+                row == 2 ? COL_GREEN : viewHue());
     } else {
       // Disabled rows are drawn, not hidden: the operator should see that the
       // command exists and know why it is unavailable.
-      lcd.fillRect(4, y, SCREEN_W - 8, ROW_H - 4, COL_DIM);
-      int top = y + (ROW_H - 4 - CHAR_H) / 2;
-      tracked(7, top, kMenuRows[row], COL_GRID, 1, 30);
+      gfx->fillRect(4, y, SCREEN_W - 8, ROW_H - 4, COL_DIM);
+      int top = y + (ROW_H - 4 - TEXT_H) / 2;
+      tracked(7, top, kMenuRows[row], COL_GRID, TEXT, 30);
       tracked(SCREEN_W - 11 - trackedWidth(kMenuCodes[row]), top, kMenuCodes[row],
-              COL_GRID, 1, 4);
+              COL_GRID, TEXT, 4);
     }
   }
   if (eventCount > 0) {
@@ -890,29 +1377,29 @@ void renderMenu() {
     char line[64];
     snprintf(line, sizeof(line), "LAST CHANGE  %s %s", latest.attached ? "+" : "-",
              latest.name);
-    printClipped(5, CONTENT_Y + MENU_ROWS * ROW_H + 6, line, 52,
-                 latest.attached ? COL_GREEN : COL_AMBER);
+    printSmall(5, CONTENT_Y + MENU_ROWS * ROW_H + 3, line, 52,
+               latest.attached ? viewInk() : shade(viewInk(), 3, 5));
   }
   drawNav();
 }
 
 void renderEvents() {
-  drawHeader("DEVICE CHANGES");
-  drawSubtitle("ATTACH AND DETACH NOTICES", COL_PALE);
+  drawHeader("CHANGES");
+  drawSubtitle("ATTACH / DETACH", COL_PALE);
   if (eventCount == 0) {
-    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, COL_GREEN);
-    tracked(14, CONTENT_Y + 16, "NOTHING HAS CHANGED YET", COL_PALE, 1, 36);
+    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, viewInk());
+    tracked(14, CONTENT_Y + 16, "NO CHANGES YET", COL_PALE, TEXT, 36);
     drawNav();
     return;
   }
   for (int i = 0; i < eventCount; ++i) {
     const DeviceEvent& entry = events[eventCount - 1 - i];
-    int y = CONTENT_Y + i * 21;
-    if (y > CONTENT_BOTTOM - 20) break;
-    uint16_t colour = entry.attached ? COL_GREEN : COL_AMBER;
-    slab(4, y, 18, 11, entry.attached ? "+" : "-", colour);
-    printClipped(28, y + 2, entry.name, 48, COL_PALE);
-    printClipped(28, y + 11, entry.group, 48, COL_MUTED);
+    int y = CONTENT_Y + i * 28;
+    if (y > CONTENT_BOTTOM - 26) break;
+    uint16_t colour = entry.attached ? viewHue() : shade(viewHue(), 3, 5);
+    slab(4, y, 22, TEXT_H + 2, entry.attached ? "+" : "-", colour);
+    printClipped(32, y + 1, entry.name, 46, COL_WHITE);
+    printSmall(32, y + 19, entry.group, 46, COL_MUTED);
   }
   drawNav();
 }
@@ -920,33 +1407,33 @@ void renderEvents() {
 // ----------------------------------------------------------------- settings
 
 void renderSettings() {
-  drawHeader("WI-FI / RESEARCH");
-  drawSubtitle("CREDENTIALS NEVER LEAVE THIS DEVICE", COL_PALE);
+  drawHeader("NETWORK");
+  drawSubtitle("PASSWORDS STAY HERE", COL_PALE);
   char line[72];
   int y = CONTENT_Y;
 
-  y = sectionSlab(y, "NETWORK", COL_CYAN);
+  y = sectionSlab(y, "NETWORK", viewHue());
   if (portalRunning()) {
-    printClipped(7, y, "SETUP AP: CYD-INSPECTOR", 52, COL_AMBER);
+    printSmall(7, y, "SETUP AP: CYD-INSPECTOR", 52, viewInk());
     y += 10;
-    printClipped(7, y, "Open http://192.168.4.1 on your phone", 52, COL_PALE);
+    printSmall(7, y, "Open http://192.168.4.1 on your phone", 52, COL_PALE);
   } else if (WiFi.status() == WL_CONNECTED) {
     snprintf(line, sizeof(line), "%s", WiFi.SSID().c_str());
-    printClipped(7, y, line, 52, COL_GREEN);
+    printSmall(7, y, line, 52, COL_PALE);
     y += 10;
     snprintf(line, sizeof(line), "IP %s", WiFi.localIP().toString().c_str());
-    printClipped(7, y, line, 52, COL_PALE);
+    printSmall(7, y, line, 52, COL_PALE);
   } else {
-    printClipped(7, y, "offline - logging still active", 52, COL_PALE);
+    printSmall(7, y, "offline - logging still active", 52, COL_PALE);
   }
   y += 12;
 
   const HostInfo& host = displayed().host;
-  y = sectionSlab(y, "HOST MODEL", COL_CYAN);
-  printClipped(7, y, host.model[0] ? host.model : "not supplied", 52, COL_PALE);
+  y = sectionSlab(y, "HOST MODEL", viewHue());
+  printSmall(7, y, host.model[0] ? host.model : "not supplied", 52, COL_PALE);
   y += 12;
 
-  y = sectionSlab(y, "LATEST RESEARCH", COL_CYAN);
+  y = sectionSlab(y, "LATEST RESEARCH", viewHue());
   // Wrap the lookup text at word boundaries across the remaining lines.
   const char* text = researchText();
   int limit = 52;
@@ -964,7 +1451,7 @@ void renderSettings() {
                    : static_cast<int>(sizeof(chunk)) - 1;
     memcpy(chunk, text, copy);
     chunk[copy] = '\0';
-    printClipped(7, y, chunk, limit, COL_PALE);
+    printSmall(7, y, chunk, limit, COL_PALE);
     text += take;
     while (*text == ' ') ++text;
     y += 10;
@@ -983,7 +1470,7 @@ uint16_t tierColour() {
     case PortTier::POWER: return COL_GREEN;
     case PortTier::HOST: return COL_RED;
     case PortTier::TRAFFIC: return COL_AMBER;
-    case PortTier::AGENT: return COL_CYAN;
+    case PortTier::AGENT: return COL_GREEN;
     default: return COL_GRID;
   }
 }
@@ -993,18 +1480,18 @@ void renderProbe() {
 
   char line[80];
   if (probeReport.openedBaud != 115200) {
-    snprintf(line, sizeof(line), "LISTENING AT %lu BAUD (DETECTED)",
+    snprintf(line, sizeof(line), "%lu BAUD DETECTED",
              static_cast<unsigned long>(probeReport.openedBaud));
   } else {
-    snprintf(line, sizeof(line), "LISTENING AT 115200 BAUD");
+    snprintf(line, sizeof(line), "115200 BAUD");
   }
   drawSubtitle(line, COL_PALE);
 
   // 1. The verdict, as a solid bar, with the honest caveat under it.
   int y = CONTENT_Y;
   drawVerdictBar(y, probeTierLabel(), tierColour());
-  y += 12;
-  printClipped(5, y, probeTierDetail(), 52, COL_MUTED);
+  y += TEXT_H + 6;
+  printSmall(5, y, probeTierDetail(), 52, COL_MUTED);
   y += 11;
 
   // 2. Evidence. Four numbers that between them say what is happening.
@@ -1013,39 +1500,39 @@ void renderProbe() {
   snprintf(line, sizeof(line), "%s IN   %lu B/s   %lu LINES", a,
            static_cast<unsigned long>(probeReport.bytesPerSecond),
            static_cast<unsigned long>(probeReport.totalLines));
-  printClipped(5, y, line, 52, probeReport.totalBytes > 0 ? COL_PALE : COL_GRID);
+  printSmall(5, y, line, 52, probeReport.totalBytes > 0 ? COL_PALE : COL_GRID);
   y += 10;
 
   if (probeReport.hostResetSeen) {
     snprintf(line, sizeof(line), "PORT OPENED %lums AFTER POWER-UP  BOOT %lu",
              static_cast<unsigned long>(probeReport.resetAfterMs),
              static_cast<unsigned long>(probeReport.bootCount));
-    printClipped(5, y, line, 52, COL_RED);
+    printSmall(5, y, line, 52, COL_RED);
   } else if (probeReport.burstPeriodMs > 0) {
     snprintf(line, sizeof(line), "BURSTS EVERY %lums   %u%% PRINTABLE",
              static_cast<unsigned long>(probeReport.burstPeriodMs),
              probeReport.printablePercent);
-    printClipped(5, y, line, 52, COL_PALE);
+    printSmall(5, y, line, 52, COL_PALE);
   } else {
     snprintf(line, sizeof(line), "QUIET %lus   %u%% PRINTABLE   %u%% NULL",
              static_cast<unsigned long>(probeReport.quietMs / 1000),
              probeReport.printablePercent, probeReport.nullPercent);
-    printClipped(5, y, line, 52, COL_MUTED);
+    printSmall(5, y, line, 52, COL_MUTED);
   }
   y += 13;
 
   // 3. Ranked identification, each with a confidence bar.
   if (probeReport.guessCount == 0) {
-    printClipped(5, y, "nothing to identify yet", 52, COL_GRID);
+    printSmall(5, y, "nothing to identify yet", 52, COL_GRID);
     y += 12;
   }
   for (int i = 0; i < probeReport.guessCount; ++i) {
     const ProbeGuess& guess = probeReport.guesses[i];
-    uint16_t hue = i == 0 ? COL_YELLOW : shade(COL_YELLOW, 3, 5);
-    printClipped(5, y, guess.name, 34, i == 0 ? COL_PALE : COL_MUTED);
+    uint16_t hue = i == 0 ? COL_GREEN : shade(COL_GREEN, 3, 5);
+    printSmall(5, y, guess.name, 34, i == 0 ? COL_PALE : COL_MUTED);
     char percent[8];
     snprintf(percent, sizeof(percent), "%u%%", guess.confidence);
-    printClipped(SCREEN_W - 5 - static_cast<int>(strlen(percent)) * CHAR_W, y, percent, 6, hue);
+    printSmall(SCREEN_W - 5 - static_cast<int>(strlen(percent)) * CHAR_W, y, percent, 6, hue);
     segments(220, y + 1, 60, 6, guess.confidence / 100.0f, hue, 10);
     y += 11;
   }
@@ -1057,13 +1544,13 @@ void renderProbe() {
   char rows[PROBE_TEXT_ROWS][PROBE_TEXT_COLS + 1];
   bool hexMode = false;
   int count = probeRenderLines(rows, hexMode);
-  lcd.drawFastHLine(4, y, SCREEN_W - 8, shade(COL_YELLOW, 1, 3));
+  gfx->drawFastHLine(4, y, SCREEN_W - 8, shade(COL_GREEN, 1, 3));
   y += 3;
   if (count == 0) {
-    printClipped(7, y, "no bytes captured", 52, COL_GRID);
+    printSmall(7, y, "no bytes captured", 52, COL_GRID);
   }
   for (int r = 0; r < count && y < CONTENT_BOTTOM - 8; ++r) {
-    printClipped(7, y, rows[r], 52, hexMode ? COL_CYAN : COL_PALE);
+    printSmall(7, y, rows[r], 52, hexMode ? COL_GREEN : COL_PALE);
     y += 9;
   }
   drawNav();
@@ -1073,11 +1560,52 @@ void renderProbe() {
 // sampling does not look like a hung panel.
 }  // namespace
 
+// True for any view whose renderer blits a sprite. pushSprite() opens its
+// own transaction and sets its own address window, so it must never run
+// inside one we opened: nested, the blit lands in whatever window was set
+// last, which is how the schematic ended up drawn over the tile beside it.
+bool viewBlitsSprites() { return view == View::DASHBOARD; }
+
+
+// ---------------------------------------------------------------------------
+// Published in ui.h. These sit outside the anonymous namespace but still see
+// the file-scope state above them.
+// ---------------------------------------------------------------------------
+
+void uiBeginGraphics() {
+  tileCanvas.setColorDepth(16);
+  tileCanvasReady = tileCanvas.createSprite(TILE_W, TILE_H) != nullptr;
+}
+
+bool uiWireframeTile(int panel) { return panel == SCHEMATIC_PANEL; }
+
+// Which slot the schematic owns. main.cpp routes a tap there to the big
+// schematic, and names the reading it displaces on that screen's nav.
+int uiSchematicSlotIndex() { return SCHEMATIC_PANEL; }
+
+void uiAdvanceWireframe() {
+  // A degree and a half per 90 ms frame, so a revolution takes twenty
+  // seconds. The step is what was slowed, never the 90 ms tick: at this rate
+  // the widest vertex moves under a pixel per frame, and ticking half as
+  // often instead would turn that into a visible stutter rather than drift.
+  wireframeAngle += 0.0275f;
+  if (wireframeAngle > 6.2831853f) wireframeAngle -= 6.2831853f;
+}
+
+bool uiMenuRowEnabled(int row) {
+  if (row == 2) return true;  // the probe is never unavailable
+  if (row == 6) return reviewingHistory;
+  if (row <= 1) {
+    return hostLink.state == LinkState::LIVE || hostLink.state == LinkState::STALE;
+  }
+  return true;
+}
+
 // ---------------------------------------------------------------- interface
 
 void uiBegin() {
-  lcd.setTextWrap(false);
-  lcd.fillScreen(COL_BLACK);
+  gfx->setTextWrap(false);
+  gfx->fillScreen(COL_BLACK);
 }
 
 // True once the panel has waited long enough with no host to be worth
@@ -1089,10 +1617,10 @@ bool uiProbeOffered() {
 }
 
 void uiProbeBusy(const char* message) {
-  lcd.startWrite();
-  slab(0, SUBTITLE_Y - 2, SCREEN_W, 12, nullptr, COL_YELLOW);
-  tracked(5, SUBTITLE_Y, message, COL_BLACK, 1, 38);
-  lcd.endWrite();
+  gfx->startWrite();
+  slab(0, SUBTITLE_Y - 2, SCREEN_W, TEXT_H + 4, nullptr, COL_GREEN);
+  tracked(5, SUBTITLE_Y, message, inkOn(COL_GREEN), TEXT, 38);
+  gfx->endWrite();
 }
 
 int uiNavLabels(const char* labels[4], uint16_t colours[4]) {
@@ -1100,55 +1628,58 @@ int uiNavLabels(const char* labels[4], uint16_t colours[4]) {
   colours[0] = colours[1] = colours[2] = colours[3] = COL_PALE;
   switch (view) {
     case View::DASHBOARD:
-      labels[0] = "DEV";  colours[0] = COL_CYAN;
-      labels[1] = "DGN";  colours[1] = COL_MAGENTA;
-      labels[2] = "CYD";  colours[2] = COL_BLUE;
-      labels[3] = "CMD";  colours[3] = COL_GREEN;
+      labels[0] = "DEV";  colours[0] = viewInk();
+      labels[1] = "DGN";  colours[1] = viewInk();
+      labels[2] = "CYD";  colours[2] = viewInk();
+      labels[3] = "CMD";  colours[3] = viewInk();
       return 4;
     case View::DETAIL:
-      labels[0] = "BACK"; colours[0] = COL_AMBER;
+      labels[0] = "BACK"; colours[0] = viewInk();
       labels[1] = "PREV";
       labels[2] = "NEXT";
-      if (reviewingHistory) { labels[3] = "LIVE"; colours[3] = COL_GREEN; }
+      if (reviewingHistory) { labels[3] = "LIVE"; colours[3] = viewInk(); }
+      return 4;
+    case View::SCHEMATIC:
+      labels[0] = "BACK"; colours[0] = viewInk();
       return 4;
     case View::DEVICE_GROUPS_VIEW:
     case View::DEVICE_LIST:
-      labels[0] = "BACK";   colours[0] = COL_CYAN;
+      labels[0] = "BACK";   colours[0] = viewInk();
       labels[1] = "UP";
       labels[2] = "DOWN";
-      labels[3] = "RESCAN"; colours[3] = COL_AMBER;
+      labels[3] = "SCAN"; colours[3] = viewInk();
       return 4;
     case View::DIAGNOSTICS:
-      labels[0] = "BACK"; colours[0] = COL_MAGENTA;
+      labels[0] = "BACK"; colours[0] = viewInk();
       labels[1] = "UP";
       labels[2] = "DOWN";
-      labels[3] = problemsOnly ? "ALL" : "ISSUES";
-      colours[3] = COL_AMBER;
+      labels[3] = problemsOnly ? "ALL" : "FAULT";
+      colours[3] = viewInk();
       return 4;
     case View::SELF:
-      labels[0] = "BACK"; colours[0] = COL_BLUE;
-      labels[1] = "SCAN"; colours[1] = COL_AMBER;
+      labels[0] = "BACK"; colours[0] = viewInk();
+      labels[1] = "SCAN"; colours[1] = viewInk();
       labels[2] = "RFRSH";
-      labels[3] = "DIAG"; colours[3] = COL_GREEN;
+      labels[3] = "DIAG"; colours[3] = viewInk();
       return 4;
     case View::HISTORY:
-      labels[0] = "BACK"; colours[0] = COL_BLUE;
+      labels[0] = "BACK"; colours[0] = viewInk();
       labels[1] = "UP";
       labels[2] = "DOWN";
-      if (reviewingHistory) { labels[3] = "LIVE"; colours[3] = COL_GREEN; }
+      if (reviewingHistory) { labels[3] = "LIVE"; colours[3] = viewInk(); }
       return 4;
     case View::MENU:
     case View::EVENTS:
-      labels[0] = "BACK"; colours[0] = COL_GREEN;
+      labels[0] = "BACK"; colours[0] = viewInk();
       return 4;
     case View::SETTINGS:
-      labels[0] = "BACK"; colours[0] = COL_CYAN;
-      labels[1] = "WI-FI"; colours[1] = COL_AMBER;
-      labels[2] = "LOOKUP"; colours[2] = COL_CYAN;
+      labels[0] = "BACK"; colours[0] = viewInk();
+      labels[1] = "WI-FI"; colours[1] = viewInk();
+      labels[2] = "INFO"; colours[2] = viewInk();
       return 4;
     case View::PROBE:
-      labels[0] = "BACK"; colours[0] = COL_YELLOW;
-      labels[1] = "BAUD"; colours[1] = COL_CYAN;
+      labels[0] = "BACK"; colours[0] = COL_GREEN;
+      labels[1] = "BAUD"; colours[1] = COL_GREEN;
       // POKE writes bytes into a system we have not identified, so it is a
       // button and never automatic.
       labels[2] = "POKE"; colours[2] = COL_AMBER;
@@ -1159,9 +1690,7 @@ int uiNavLabels(const char* labels[4], uint16_t colours[4]) {
   }
 }
 
-void uiRender() {
-  lcd.startWrite();
-  lcd.fillScreen(COL_BLACK);
+void renderCurrentView() {
   switch (view) {
     case View::DASHBOARD: renderDashboard(); break;
     case View::DETAIL: renderDetail(); break;
@@ -1174,38 +1703,70 @@ void uiRender() {
     case View::EVENTS: renderEvents(); break;
     case View::SETTINGS: renderSettings(); break;
     case View::PROBE: renderProbe(); break;
+    case View::SCHEMATIC: renderSchematic(); break;
     default: break;
   }
-  lcd.endWrite();
+}
+
+void uiRender() {
+  const bool batch = !viewBlitsSprites();
+  if (batch) gfx->startWrite();
+  gfx->fillScreen(COL_BLACK);
+  renderCurrentView();
+  if (batch) gfx->endWrite();
+}
+
+void uiRepaint() {
+  const bool batch = !viewBlitsSprites();
+  if (batch) gfx->startWrite();
+  gfx->fillRect(0, CONTENT_Y, SCREEN_W, CONTENT_BOTTOM - CONTENT_Y, COL_BLACK);
+  renderCurrentView();
+  if (batch) gfx->endWrite();
+}
+
+// The big schematic turns on the same clock as the tile, and like the tile
+// it touches nothing but its own field.
+void uiRefreshSchematic() {
+  schematicAngle = wireframeAngle;
+  drawSchematicModel();
+}
+
+void uiRefreshWireframe() {
+  if (!uiSchematicVisible()) return;
+  uiAdvanceWireframe();
+  drawTile(SCHEMATIC_PANEL % TILES_PER_PAGE);  // the blit is its own write
 }
 
 void uiRefreshValues() {
-  lcd.startWrite();
-  if (view == View::DASHBOARD) refreshDashboard();
-  else if (view == View::DETAIL) refreshDetail();
-  lcd.endWrite();
+  if (view == View::DASHBOARD) {
+    refreshDashboard();  // each tile blits itself; no outer transaction
+  } else if (view == View::DETAIL) {
+    gfx->startWrite();
+    refreshDetail();
+    gfx->endWrite();
+  }
 }
 
 // The boot screen sets the type for everything that follows: a black field, a
 // tracked title, one solid bar of orange, and a segmented progress meter.
 void uiBoot(const char* phase, int percent) {
-  lcd.startWrite();
-  lcd.fillScreen(COL_BLACK);
-  slab(0, 44, SCREEN_W, 22, nullptr, COL_AMBER);
-  tracked(14, 51, "SYSTEM INSPECTOR", COL_BLACK, 1, 20);
-  tracked(14, 76, "HOST AND PERIPHERAL DIAGNOSTICS", COL_MUTED, 1, 36);
+  gfx->startWrite();
+  gfx->fillScreen(COL_BLACK);
+  slab(0, 44, SCREEN_W, 22, nullptr, COL_BLUE);
+  tracked(14, 51, "SYSTEM INSPECTOR", COL_WHITE, TEXT, 20);
+  tracked(14, 76, "HOST AND PERIPHERAL DIAGNOSTICS", COL_MUTED, TEXT, 36);
 
-  brackets(14, 100, SCREEN_W - 28, 46, shade(COL_AMBER, 3, 5), 8);
-  tracked(22, 110, phase, COL_PALE, 1, 34);
+  brackets(14, 100, SCREEN_W - 28, 46, shade(COL_SKY, 3, 5), 8);
+  tracked(22, 110, phase, COL_PALE, TEXT, 34);
   int clamped = percent < 0 ? 0 : percent > 100 ? 100 : percent;
-  segments(22, 124, SCREEN_W - 44, 12, clamped / 100.0f, COL_AMBER, 20);
+  segments(22, 124, SCREEN_W - 44, 12, clamped / 100.0f, COL_SKY, 20);
 
   char line[48];
   snprintf(line, sizeof(line), "%s REV%u / %u MHZ", selfReport.chip,
            static_cast<unsigned>(selfReport.revision),
            static_cast<unsigned>(selfReport.cpuMHz));
-  tracked(14, 162, line, COL_GRID, 1, 36);
-  lcd.endWrite();
+  tracked(14, 162, line, COL_GRID, TEXT, 36);
+  gfx->endWrite();
 }
 
 int uiNavHit(int x, int y) {
@@ -1224,18 +1785,22 @@ int uiRowHit(int y, int top, int rowHeight, int rows) {
   return index;
 }
 
+// Returns the panel under the point, not the slot: callers care which
+// instrument was touched, not where on the page it happened to be.
 int uiTileHit(int x, int y) {
-  for (int i = 0; i < 6; ++i) {
+  for (int slot = 0; slot < TILES_PER_PAGE; ++slot) {
     int tx, ty;
-    tileBounds(i, tx, ty);
-    if (x >= tx && x < tx + TILE_W && y >= ty && y < ty + TILE_H) return i;
+    tileBounds(slot, tx, ty);
+    if (x >= tx && x < tx + TILE_W && y >= ty && y < ty + TILE_H) {
+      return panelAt(slot);
+    }
   }
   return -1;
 }
 
 int uiListTop() {
   // The diagnostics screen spends its first band on the verdict bar.
-  if (view == View::DIAGNOSTICS) return CONTENT_Y + 16;
+  if (view == View::DIAGNOSTICS) return CONTENT_Y + TEXT_H + 8;
   return CONTENT_Y;
 }
 
@@ -1266,7 +1831,28 @@ void uiToggleProblemFilter() {
 bool uiProblemFilter() { return problemsOnly; }
 
 // The dashboard tile order is needed by the touch router in main.cpp.
-Metric uiTileMetric(int index) {
-  if (index < 0 || index >= 6) return Metric::CPU;
-  return kTileMetric[index];
+Metric uiTileMetric(int panel) {
+  if (panel < 0 || panel >= PANEL_COUNT) return Metric::CPU;
+  return kPanelMetric[panel];
+}
+
+// The pager lives at the right of the subtitle row rather than taking a nav
+// slot: all four of those are destinations, and a dashboard that cannot
+// reach the device list to show you a second page is a bad trade.
+bool uiPagerHit(int x, int y) {
+  return y >= SUBTITLE_Y - 4 && y < CONTENT_Y && x >= SCREEN_W - 46;
+}
+
+void uiNextDashboardPage() {
+  dashboardPage = (dashboardPage + 1) % PAGE_COUNT;
+}
+
+// The schematic only turns while the page holding it is on screen.
+bool uiSchematicVisible() {
+  return dashboardPage == SCHEMATIC_PANEL / TILES_PER_PAGE;
+}
+
+void uiDashboardPage(int& page, int& count) {
+  page = dashboardPage + 1;
+  count = PAGE_COUNT;
 }

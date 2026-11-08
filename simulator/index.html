@@ -71,24 +71,38 @@
 // pixel-faithful. Colours are the RGB565 constants converted to sRGB.
 // ---------------------------------------------------------------------------
 const W = 320, H = 240;
-const HEADER_H = 20, SUBTITLE_Y = 24, CONTENT_Y = 36, CONTENT_BOTTOM = 210;
-const NAV_Y = 214, NAV_H = 24;
-const ROW_H = 22, DEVICE_ROW_H = 26, CHECK_ROW_H = 26;
+// One step up, everywhere: the 6 x 8 font at 1:1 is about 1.6 mm tall on a
+// 2.8-inch panel. Every label, row and reading draws at TEXT or larger.
+const TEXT = 2;
+const HEADER_H = 26, SUBTITLE_Y = 30, CONTENT_Y = 50, CONTENT_BOTTOM = 212;
+const NAV_Y = 216, NAV_H = 22;
+const ROW_H = 22, DEVICE_ROW_H = 36, CHECK_ROW_H = 36;
 const NAV_COUNT = 4, NAV_W = 78, NAV_STRIDE = 80, NAV_LEFT = 1;
+// A fixed slot for the link state, so the title can never grow into the space
+// a longer label needs and the 1 Hz repaint can clear a constant region.
+const LINK_SLOT_W = 72;
 const CHAR_W = 6, CHAR_H = 8, TRACK_ADV = 8;
+const TEXT_H = CHAR_H * TEXT;      // one line of body type
+const TILE_BAND_H = 20;            // the code band across a tile
 
 // The RGB565 constants of config.h, converted to the sRGB the panel actually
 // emits -- not the ideal colours they were chosen from. A 5/6/5 display cannot
 // show #FF7A00, so the preview must not either.
+// Cards: the saturated fields an instrument is drawn on, with white ink. The
+// values are config.h's RGB565 constants as the panel actually emits them.
+// Amber is caution and red is a fault, as ink; green is the port probe alone.
 const C = {
-  black: '#000000', amber: '#FF7900', cyan: '#00D7FF', blue: '#4A79FF',
-  magenta: '#FF1084', green: '#00D200', red: '#FF0000', pale: '#D6D7C5',
-  yellow: '#FFD200',
+  blue: '#196DD6', purple: '#4A288C', brick: '#B53929', green: '#29CA42',
+  white: '#FFFFFF',
+  sky: '#4A9AFF', lilac: '#9C79FF',          // blue and purple as ink on black
+  black: '#000000', amber: '#FF7900', red: '#FF0000', pale: '#D6D7C5',
   muted: '#7B797B', grid: '#5A5D5A', dim: '#212421',
 };
+const LEVEL_CAUTION = 0.78, LEVEL_CRITICAL = 0.90;
 
-const TILE_X = [2, 108, 214], TILE_Y = [CONTENT_Y, CONTENT_Y + 82];
-const TILE_W = 104, TILE_H = 78, SUMMARY_Y = 200;
+const TILE_W = 157, TILE_H = 68;
+const TILE_X = [2, 161], TILE_Y = [CONTENT_Y, CONTENT_Y + TILE_H + 4];
+const SUMMARY_Y = CONTENT_BOTTOM - TEXT_H - 4;
 const HISTORY_POINTS = 120;
 const MAX_DEVICES_PER_GROUP = 16;
 
@@ -115,7 +129,14 @@ const METRIC_MAX = {
   CPU: 100, MEMORY: 100, DISK: 100, BATTERY: 100, TEMPERATURE: 95,
   NETWORK: 20 * 1024 * 1024, DISK_IO: 20 * 1024 * 1024,
 };
-const TILE_METRIC = ['CPU', 'MEMORY', 'DISK', 'NETWORK', 'DISK_IO', 'TEMPERATURE'];
+// Seven panels across two pages of four. At six tiles to a page the type had
+// to stay small to fit; at four there is room for a reading three times the
+// height of the body text, and nothing is displaced to make room for the
+// schematic -- every metric still has a panel of its own.
+const PANEL_COUNT = 7, TILES_PER_PAGE = 4, SCHEMATIC_PANEL = 0;
+const PAGE_COUNT = Math.ceil(PANEL_COUNT / TILES_PER_PAGE);
+const TILE_METRIC = ['CPU', 'CPU', 'MEMORY', 'DISK', 'NETWORK', 'TEMPERATURE',
+  'DISK_IO'];
 
 // ---------------------------------------------------------------------------
 // Instrument state: the same shape the firmware keeps.
@@ -184,19 +205,56 @@ function shade(colour, numerator, denominator) {
   return '#' + [r, gr, b].map(v => v.toString(16).padStart(2, '0')).join('');
 }
 
+const rgb = (c) => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16));
+
+// Which of black and white reads on a filled field, by luma. The cards are
+// dark and saturated, so their ink is white; the light amber keeps black.
+function inkOn(fill) {
+  const [r, g, b] = rgb(fill);
+  return (r * 299 + g * 587 + b * 114) / 1000 >= 128 ? C.black : C.white;
+}
+
+// Part of the way from a colour to white.
+function lift(colour, n, d) {
+  const out = rgb(colour).map(v => Math.round(v + (255 - v) * n / d));
+  return '#' + out.map(v => v.toString(16).padStart(2, '0')).join('');
+}
+
+// Secondary ink on a field: lifted on a dark card, darkened on a light one.
+function quietOn(fill) {
+  return inkOn(fill) === C.white ? lift(fill, 1, 2) : shade(fill, 3, 5);
+}
+
+// A card colour as ink on black: each dark field has a brighter twin.
+function glow(colour) {
+  if (colour === C.blue) return C.sky;
+  if (colour === C.purple) return C.lilac;
+  if (colour === C.brick) return C.red;
+  return colour;
+}
+
 // The gap between glyphs stays constant as the type grows: scaling it too
 // would push a seven-character reading past the edge of its tile.
 function trackAdvance(size) { return CHAR_W * size + (TRACK_ADV - CHAR_W); }
 
-function trackedWidth(str, size = 1) {
+function trackedWidth(str, size = TEXT) {
   const s = String(str ?? '');
   if (!s.length) return 0;
   return s.length * trackAdvance(size) - (TRACK_ADV - CHAR_W);
 }
 
+// The largest size at which a reading still fits its field, never below
+// TEXT. Short readings get drawn big; long ones only as small as they must.
+function fittingSize(str, width, limit = 4) {
+  for (let size = limit; size > TEXT; size--) {
+    if (trackedWidth(str, size) <= width) return size;
+  }
+  return TEXT;
+}
+
 // Wide letter-spaced caps, standing in for Eurostile Bold Extended. Labels
 // only -- data strings keep the font's own 6 px advance via clipped().
-function tracked(str, x, y, colour = C.pale, size = 1, maxChars = 64) {
+function tracked(str, x, y, colour = C.pale, size = TEXT, maxChars = 64) {
   if (str === null || str === undefined) return;
   g.fillStyle = colour;
   g.font = `${size * CHAR_H}px ui-monospace, monospace`;
@@ -206,28 +264,38 @@ function tracked(str, x, y, colour = C.pale, size = 1, maxChars = 64) {
 }
 
 // Reverse video: a solid block of hue with its label punched out in black.
-function slab(x, y, w, h, label, colour, size = 1) {
+function slab(x, y, w, h, label, colour, size = TEXT) {
   rect(x, y, w, h, colour);
   if (!label) return;
   const textX = Math.max(x + 2, x + Math.floor((w - trackedWidth(label, size)) / 2));
-  tracked(label, textX, y + Math.floor((h - CHAR_H * size) / 2), C.black, size,
+  tracked(label, textX, y + Math.floor((h - CHAR_H * size) / 2), inkOn(colour), size,
     Math.floor((w - 4) / trackAdvance(size)));
 }
 
 // A slab labelled from the left with a right-aligned code: mnemonic, index.
 function slabCoded(x, y, w, h, label, code, colour) {
   rect(x, y, w, h, colour);
-  const top = y + Math.floor((h - CHAR_H) / 2);
-  if (label) tracked(label, x + 3, top, C.black, 1, Math.floor((w - 6) / TRACK_ADV));
-  if (code) tracked(code, x + w - 3 - trackedWidth(code), top, C.black, 1, 6);
+  const top = y + Math.floor((h - TEXT_H) / 2);
+  if (label) tracked(label, x + 3, top, inkOn(colour), TEXT, Math.floor((w - 6) / trackAdvance(TEXT)));
+  if (code) tracked(code, x + w - 3 - trackedWidth(code), top, inkOn(colour), TEXT, 6);
 }
 
-// A black cut-out inset into a bar of colour, so a status hue survives on it.
-function win(x, y, w, h, label, colour) {
-  rect(x, y, w, h, C.black);
-  if (!label) return;
-  tracked(label, x + Math.floor((w - trackedWidth(label)) / 2),
-    y + Math.floor((h - CHAR_H) / 2), colour, 1, Math.floor((w - 2) / TRACK_ADV));
+// A code cell: a slab sized to one mnemonic, and the only chrome that fills.
+// Measured off one dashboard, the solid header, nav and tile bands were 31%
+// of the panel while the readings they framed were 0.2%.
+function codeCell(x, y, h, label, colour) {
+  const w = trackedWidth(label) + 6;
+  rect(x, y, w, h, colour);
+  tracked(label, x + 3, y + Math.floor((h - TEXT_H) / 2), inkOn(colour), TEXT, 8);
+  return w;
+}
+
+// A tile's caption: the mnemonic in white at the left of the card, the index
+// lifted from the card's own colour at the right.
+function tileBand(x, y, w, label, code, field) {
+  const top = y + Math.floor((TILE_BAND_H - TEXT_H) / 2);
+  tracked(label, x + 4, top, inkOn(field), TEXT, 6);
+  tracked(code, x + w - 4 - trackedWidth(code), top, quietOn(field), TEXT, 4);
 }
 
 // Corner ticks rather than a drawn box.
@@ -250,24 +318,41 @@ function segments(x, y, w, h, ratio, colour, count = 12) {
   }
 }
 
+// Fills only when the verdict is one. A calm verdict used to carry a
+// 320 x 10 bar of near-white across the dashboard to say nothing was wrong.
 function verdictBar(y, label, colour) {
-  slab(0, y, W, 10, null, colour);
-  tracked(label, 5, y + 1, C.black, 1, Math.floor((W - 10) / TRACK_ADV));
+  const h = TEXT_H + 4;
+  if (colour === C.red || colour === C.brick) {
+    slab(0, y, W, h, null, colour);
+    tracked(label, 5, y + 2, inkOn(colour), TEXT, Math.floor((W - 10) / trackAdvance(TEXT)));
+    return;
+  }
+  rect(0, y, W, h, C.black);
+  tracked(label, 5, y + 2, glow(colour), TEXT, Math.floor((W - 10) / trackAdvance(TEXT)));
+  hline(0, y + h - 1, W, shade(glow(colour), 2, 5));
 }
 
 // A section heading inside a dense readout.
-function sectionSlab(y, label, colour) {
-  slab(4, y, W - 8, 10, null, colour);
-  tracked(label, 7, y + 1, C.black, 1, 20);
-  return y + 12;
+// `size` exists for the SELF screen alone: eighteen lines of reference dump
+// that would need three pages of scrolling at body size.
+function sectionSlab(y, label, colour, size = TEXT) {
+  const h = CHAR_H * size + 2;
+  slab(4, y, W - 8, h, null, colour);
+  tracked(label, 7, y + 1, inkOn(colour), size, 20);
+  return y + h + 2;
 }
 
-function clipped(str, x, y, maxPx, colour = C.pale, size = 1) {
+function clipped(str, x, y, maxPx, colour = C.pale, size = TEXT) {
   const limit = Math.floor(maxPx / (CHAR_W * size));
   let s = String(str ?? '');
   if (s.length > limit) s = s.slice(0, Math.max(0, limit - 1)) + '~';
   text(s, x, y, size, colour);
 }
+
+// The compact face, for text that is read rather than glanced at: prose, a
+// byte stream, the detail line under a row. Labels, readings and anything you
+// tap stay at TEXT; this is what lets a dense screen hold its content.
+function small(str, x, y, maxPx, colour) { clipped(str, x, y, maxPx, colour, 1); }
 
 function rect(x, y, w, h, colour) { g.fillStyle = colour; g.fillRect(x, y, w, h); }
 
@@ -278,17 +363,52 @@ function navX(index) { return NAV_LEFT + index * NAV_STRIDE; }
 
 function meterColour(ratio) {
   if (ratio === null || Number.isNaN(ratio)) return C.dim;
-  if (ratio < 0.55) return C.green;
-  if (ratio < 0.78) return C.amber;
-  return C.red;
+  // The card colour of this level: cool while all is well, amber at caution,
+  // brick at critical. Red is the one warm hue, which is why it reads.
+  if (ratio < LEVEL_CAUTION) return C.blue;
+  return ratio < LEVEL_CRITICAL ? C.amber : C.brick;
 }
 
+// CALM keeps the card's role colour; CAUTION and CRITICAL change it.
+function meterLevel(ratio) {
+  if (ratio === null || Number.isNaN(ratio)) return 'unknown';
+  if (ratio < LEVEL_CAUTION) return 'calm';
+  if (ratio < LEVEL_CRITICAL) return 'caution';
+  return 'critical';
+}
+
+// pale -> amber -> red. A list of healthy devices stays quiet.
 function deviceColour(status) {
-  return { ok: C.green, warn: C.amber, error: C.red, off: C.grid }[status] || C.pale;
+  return { ok: C.pale, warn: C.amber, error: C.red, off: C.grid }[status] || C.pale;
 }
 
 function checkColour(status) {
-  return { pass: C.green, warn: C.amber, fail: C.red, skip: C.grid }[status] || C.cyan;
+  return { pass: C.pale, warn: C.amber, fail: C.red, skip: C.grid }[status] || C.pale;
+}
+
+// Percent-of-capacity metrics have a real ceiling. Throughput does not: a
+// link has no "full", and the 20 MB/s guessed for one drew every trace as a
+// flat line along the bottom of its tile on any machine not saturating its
+// interface -- which is every machine, nearly all the time.
+function metricHasCeiling(metric) {
+  return metric !== 'NETWORK' && metric !== 'DISK_IO';
+}
+
+// What a meter and trace are drawn against: a fixed ceiling where one
+// exists, otherwise the tallest sample in the window, floored at 256 KB/s so
+// an idle link does not amplify its own noise into a mountain range.
+function metricScale(metric) {
+  if (metricHasCeiling(metric)) return METRIC_MAX[metric];
+  let peak = 0;
+  for (const v of state.series[metric]) {
+    if (v !== null && v !== undefined && !Number.isNaN(v) && v > peak) peak = v;
+  }
+  const value = metricValue(metric);
+  if (value !== null && value !== undefined && !Number.isNaN(value) && value > peak) {
+    peak = value;
+  }
+  const quiet = 256 * 1024;
+  return peak > quiet ? peak : quiet;
 }
 
 function ratioOf(value, maximum) {
@@ -409,86 +529,101 @@ function populatedGroups() {
 // Drawing: one function per view, matching firmware/src/ui.cpp.
 // ---------------------------------------------------------------------------
 function linkColour() {
-  return { LIVE: C.green, STALE: C.amber, LOST: C.red }[state.link.state] || C.grid;
+  return { LIVE: viewInk(), STALE: C.amber, LOST: C.red }[state.link.state] || C.grid;
 }
 
-// Each screen owns a hue, as every console in the film did.
-const VIEW_ACCENT = {
-  DASHBOARD: C.amber, DETAIL: C.amber, DEVICE_GROUPS: C.cyan, DEVICE_LIST: C.cyan,
-  DIAGNOSTICS: C.magenta, SELF: C.blue, HISTORY: C.blue, MENU: C.green,
-  EVENTS: C.green, SETTINGS: C.cyan, PROBE: C.yellow,
-};
 const VIEW_CODE = {
   DASHBOARD: 'SYS', DETAIL: null, DEVICE_GROUPS: 'DEV', DEVICE_LIST: 'DEV',
   DIAGNOSTICS: 'DGN', SELF: 'CYD', HISTORY: 'LOG', MENU: 'CMD',
-  EVENTS: 'EVT', SETTINGS: 'COM', PROBE: 'PRB',
+  EVENTS: 'EVT', SETTINGS: 'COM', PROBE: 'PRB', SCHEMATIC: 'SCH',
 };
-function accent() { return VIEW_ACCENT[state.view] || C.pale; }
+// A screen owns one card colour. Blue is a measured load, purple is flow,
+// structure and the things you act on, and green belongs to the port probe
+// alone -- listening rather than reporting, as on the pod's radar film.
+function viewHue() {
+  switch (state.view) {
+    case 'DIAGNOSTICS': case 'MENU': case 'SETTINGS': case 'SCHEMATIC': return C.purple;
+    case 'PROBE': return C.green;
+    default: return C.blue;
+  }
+}
+function viewInk() { return glow(viewHue()); }
 
 // One solid band of the screen's hue, code and title punched out in black, and
 // the link state in a black window so green / amber / red survives on it.
+// A code cell, the title and link state drawn in the hue, and a rule along
+// the bottom. The solid bar this replaced was the loudest thing on the panel
+// and said only which screen you were already looking at.
 function header(title) {
-  rect(0, 0, W, HEADER_H, accent());
-  const label = state.reviewing ? 'SAVED' : state.link.state;
-  const colour = state.reviewing ? C.cyan : linkColour();
-  const windowW = trackedWidth(label) + 10;
-  win(W - windowW - 3, 3, windowW, HEADER_H - 6, label, colour);
+  rect(0, 0, W, HEADER_H, C.black);
 
   // The detail screen's code is the metric's own mnemonic: on an instrument
   // the code in the corner should say which instrument this is.
   const code = (state.view === 'DETAIL' ? METRIC_CODE[state.metric] : VIEW_CODE[state.view]) || '---';
-  tracked(code, 5, 6, C.black);
-  const titleX = 5 + trackedWidth(code) + 10;
-  vline(titleX - 6, 4, HEADER_H - 8, C.black);
-  const room = (W - windowW - 8) - titleX;
-  tracked(title, titleX, 6, C.black, 1, Math.floor(room / TRACK_ADV));
+  const cell = codeCell(0, 2, HEADER_H - 4, code, viewHue());
+
+  const label = state.reviewing ? 'SAVED' : state.link.state;
+  const colour = state.reviewing ? shade(viewInk(), 3, 5) : linkColour();
+  tracked(label, W - 3 - trackedWidth(label), 5, colour);
+
+  const titleX = cell + 7;
+  const room = (W - LINK_SLOT_W - 4) - titleX;
+  tracked(title, titleX, 5, C.white, TEXT, Math.floor(room / trackAdvance(TEXT)));
+  hline(0, HEADER_H - 2, W, viewInk());
 }
 
 function subtitle(label, colour = C.pale) {
-  rect(0, SUBTITLE_Y - 2, W, 12, C.black);
-  if (label) clipped(label, 5, SUBTITLE_Y, 52 * CHAR_W, colour);
+  rect(0, SUBTITLE_Y - 2, W, TEXT_H + 4, C.black);
+  // 20 characters: the pager and the page counter own the right end.
+  if (label) clipped(label, 5, SUBTITLE_Y, 40 * CHAR_W, colour);
 }
 
 function pageCounter(first, last, total, suffix) {
   if (total <= 0) return;
   const label = first + '-' + last + '/' + total + (suffix || '');
-  clipped(label, W - 5 - label.length * CHAR_W, SUBTITLE_Y, 26 * CHAR_W, C.grid);
+  clipped(label, W - 5 - label.length * CHAR_W * TEXT, SUBTITLE_Y, 26 * CHAR_W * TEXT, C.grid);
 }
 
 function navLabels() {
   switch (state.view) {
-    case 'DASHBOARD': return [['DEV', C.cyan], ['DGN', C.magenta], ['CYD', C.blue], ['CMD', C.green]];
-    case 'DETAIL': return [['BACK', C.amber], ['PREV', C.pale], ['NEXT', C.pale],
-      state.reviewing ? ['LIVE', C.green] : null];
-    case 'DEVICE_GROUPS': return [['BACK', C.cyan], ['UP', C.pale], ['DOWN', C.pale], ['RESCAN', C.amber]];
-    case 'DEVICE_LIST': return [['BACK', C.cyan], ['UP', C.pale], ['DOWN', C.pale], ['RESCAN', C.amber]];
-    case 'DIAGNOSTICS': return [['BACK', C.magenta], ['UP', C.pale], ['DOWN', C.pale],
-      [state.problemsOnly ? 'ALL' : 'ISSUES', C.amber]];
-    case 'SELF': return [['BACK', C.blue], ['SCAN', C.amber], ['RFRSH', C.pale], ['DIAG', C.green]];
-    case 'HISTORY': return [['BACK', C.blue], ['UP', C.pale], ['DOWN', C.pale],
-      state.reviewing ? ['LIVE', C.green] : null];
-    case 'MENU': case 'EVENTS': return [['BACK', C.green], null, null, null];
-    case 'SETTINGS': return [['BACK', C.cyan], ['WI-FI', C.amber], ['LOOKUP', C.cyan], null];
-    case 'PROBE': return [['BACK', C.yellow], ['BAUD', C.cyan], ['POKE', C.amber], ['SAVE', C.green]];
+    case 'DASHBOARD': return [['DEV', viewInk()], ['DGN', viewInk()], ['CYD', viewInk()], ['CMD', viewInk()]];
+    case 'DETAIL': return [['BACK', viewInk()], ['PREV', C.pale], ['NEXT', C.pale],
+      state.reviewing ? ['LIVE', viewInk()] : null];
+    case 'DEVICE_GROUPS': return [['BACK', viewInk()], ['UP', C.pale], ['DOWN', C.pale], ['SCAN', viewInk()]];
+    case 'DEVICE_LIST': return [['BACK', viewInk()], ['UP', C.pale], ['DOWN', C.pale], ['SCAN', viewInk()]];
+    case 'DIAGNOSTICS': return [['BACK', viewInk()], ['UP', C.pale], ['DOWN', C.pale],
+      [state.problemsOnly ? 'ALL' : 'FAULT', viewInk()]];
+    case 'SELF': return [['BACK', viewInk()], ['SCAN', viewInk()], ['RFRSH', C.pale], ['DIAG', viewInk()]];
+    case 'HISTORY': return [['BACK', viewInk()], ['UP', C.pale], ['DOWN', C.pale],
+      state.reviewing ? ['LIVE', viewInk()] : null];
+    case 'MENU': case 'EVENTS': return [['BACK', viewInk()], null, null, null];
+    case 'SETTINGS': return [['BACK', viewInk()], ['WI-FI', viewInk()], ['INFO', viewInk()], null];
+    case 'PROBE': return [['BACK', C.green], ['BAUD', C.green], ['POKE', C.amber], ['SAVE', C.green]];
+    case 'SCHEMATIC': return [['BACK', viewInk()], null, null, null];
     default: return [null, null, null, null];
   }
 }
 
+// Bracketed cells, labelled in the hue. Four flat colour blocks put a sixth
+// of the panel's area into controls that carry no reading at all.
 function drawNav() {
   rect(0, NAV_Y - 2, W, H - NAV_Y + 2, C.black);
   navLabels().forEach((entry, index) => {
     if (!entry) return;
-    slab(navX(index), NAV_Y, NAV_W, NAV_H, entry[0], entry[1]);
+    const nx = navX(index);
+    brackets(nx, NAV_Y, NAV_W, NAV_H, shade(entry[1], 2, 5), 5);
+    tracked(entry[0], nx + Math.floor((NAV_W - trackedWidth(entry[0])) / 2),
+      NAV_Y + Math.floor((NAV_H - TEXT_H) / 2), entry[1], TEXT,
+      Math.floor((NAV_W - 6) / trackAdvance(TEXT)));
   });
 }
 
 // A column chart, not a polyline: solid columns rising from the baseline with
 // a bright cap, in the same family of shapes as the segment meters.
-function trace(x, y, width, height, metric, colour, baseline) {
-  rect(x, y, width, height, C.black);
+function trace(x, y, width, height, metric, cap, body, ground, baseline) {
+  rect(x, y, width, height, ground);
   const series = state.series[metric];
-  const maximum = METRIC_MAX[metric];
-  const body = shade(colour, 2, 5);
+  const maximum = metricScale(metric);
   const columns = Math.min(Math.floor(width / 2), HISTORY_POINTS);
   for (let c = 0; c < columns; c++) {
     // Right-align the newest sample, as the firmware does.
@@ -496,9 +631,9 @@ function trace(x, y, width, height, metric, colour, baseline) {
     if (ratio === null) continue;
     const tall = Math.min(height, Math.max(1, Math.floor(ratio * (height - 1))));
     rect(x + c * 2, y + height - tall, 2, tall, body);
-    rect(x + c * 2, y + height - tall, 2, 1, colour);
+    rect(x + c * 2, y + height - tall, 2, 1, cap);
   }
-  if (baseline) hline(x, y + height - 1, width, shade(colour, 3, 5));
+  if (baseline) hline(x, y + height - 1, width, body);
 }
 
 function metricText(metric) {
@@ -526,31 +661,196 @@ function dashboardSubtitle() {
   return state.host.model ? `${state.host.name} - ${state.host.model}` : state.host.name;
 }
 
-const TILE_CODE = ['CPU', 'MEM', 'STO', 'NET', 'I/O', 'THM'];
-const TILE_INDEX = ['01', '02', '03', '04', '05', '06'];
+const TILE_CODE = ['SCH', 'CPU', 'MEM', 'STO', 'NET', 'THM', 'I/O'];
+const TILE_INDEX = ['01', '02', '03', '04', '05', '06', '07'];
+let dashboardPage = 0;
+
+// The panel a page slot shows, or -1 where a page runs short.
+function panelAt(slot) {
+  const panel = dashboardPage * TILES_PER_PAGE + slot;
+  return panel < PANEL_COUNT ? panel : -1;
+}
 
 // The tile's hue is its status, not its identity: a panel that goes solid
 // orange or red is the alert, exactly as the film used it. Identity is carried
 // by the mnemonic, legible in black on every one of those hues.
-function tileHue(metric) {
-  const value = metricValue(metric);
-  if (value === null || value === undefined || Number.isNaN(value)) return C.grid;
-  return meterColour(ratioOf(value, METRIC_MAX[metric]));
+// ---------------------------------------------------------------- wireframe
+// Ported from firmware/src/ui.cpp: same vertices, same edges, same
+// projection, so the preview turns the same model the panel does.
+const BOX_EDGES = (o) => [
+  o+0,o+1, o+1,o+2, o+2,o+3, o+3,o+0,
+  o+4,o+5, o+5,o+6, o+6,o+7, o+7,o+4,
+  o+0,o+4, o+1,o+5, o+2,o+6, o+3,o+7,
+];
+
+const WIREFRAMES = {
+  board: {
+    label: 'BOARD',
+    verts: [
+      -85,-4,-52,  85,-4,-52,  85,-4,52,  -85,-4,52,
+      -85, 4,-52,  85, 4,-52,  85, 4,52,  -85, 4,52,
+       40, 4,-34,  86, 4,-34,  86, 4, 6,   40, 4, 6,
+       40,32,-34,  86,32,-34,  86,32, 6,   40,32, 6,
+      -74, 4,-50,  26, 4,-50,  26, 4,-40, -74, 4,-40,
+      -74,12,-50,  26,12,-50,  26,12,-40, -74,12,-40,
+    ],
+    edges: [...BOX_EDGES(0), ...BOX_EDGES(8), ...BOX_EDGES(16)],
+  },
+  tower: {
+    label: 'TOWER',
+    verts: [
+      -44,-92,-60, 44,-92,-60, 44,-92,60, -44,-92,60,
+      -44, 92,-60, 44, 92,-60, 44, 92,60, -44, 92,60,
+      -44, 34, 60, 44, 34, 60, -44,60, 60, 44, 60,60,
+    ],
+    edges: [...BOX_EDGES(0), 8,9, 10,11, 8,10, 9,11],
+  },
+  portable: {
+    label: 'PORTABLE',
+    verts: [
+      -80,-30,-46, 80,-30,-46, 80,-30,50, -80,-30,50,
+      -80,-18,-46, 80,-18,-46, 80,-18,50, -80,-18,50,
+      -74, 62,-74, 74, 62,-74, 74,-18,-46, -74,-18,-46,
+    ],
+    edges: [...BOX_EDGES(0), 8,9, 9,10, 10,11, 11,8],
+  },
+  host: {
+    label: 'HOST',
+    verts: [
+      -60,-60,-60, 60,-60,-60, 60,-60,60, -60,-60,60,
+      -60, 60,-60, 60, 60,-60, 60, 60,60, -60, 60,60,
+    ],
+    edges: [...BOX_EDGES(0)],
+  },
+};
+
+function hostWireframe() {
+  const h = state.host || {};
+  const hay = [h.model, h.vendor, h.chassis, h.name, h.platform]
+    .filter(Boolean).join(' ').toLowerCase();
+  const has = (n) => hay.includes(n);
+  if (has('frite') || has('raspberry') || has('libre') || has('odroid') ||
+      has('rock') || has('orange pi') || has('banana') || has('jetson') ||
+      has('beagle')) return WIREFRAMES.board;
+  if (has('laptop') || has('notebook') || has('macbook') || has('thinkpad') ||
+      has('latitude') || has('xps') || has('ideapad')) return WIREFRAMES.portable;
+  if (has('desktop') || has('tower') || has('workstation') || has('optiplex') ||
+      has('poweredge') || has('precision') || has('server')) return WIREFRAMES.tower;
+  return WIREFRAMES.host;
 }
 
-function drawTile(index) {
+let wireframeAngle = 0;
+
+function drawWireframe(x, y, w, h, model, colour, angle) {
+  const tilt = 0.42;
+  const cosA = Math.cos(angle), sinA = Math.sin(angle);
+  const cosT = Math.cos(tilt), sinT = Math.sin(tilt);
+  // The widest the model gets as it turns and the tallest the tilt makes it.
+  // Both are invariant under the rotation, so it fits without pulsing.
+  let radius = 1, height = 1;
+  for (let i = 0; i < model.verts.length / 3; i++) {
+    const vx = model.verts[i * 3], vy = model.verts[i * 3 + 1];
+    const vz = model.verts[i * 3 + 2];
+    radius = Math.max(radius, Math.hypot(vx, vz));
+    height = Math.max(height, Math.abs(vy));
+  }
+  const scale = Math.min(w * 0.46 / radius,
+    h * 0.46 / (height * cosT + radius * sinT));
+  const cx = x + w / 2, cy = y + h / 2;
+  const px = [], py = [];
+  for (let i = 0; i < model.verts.length / 3; i++) {
+    const vx = model.verts[i*3], vy = model.verts[i*3+1], vz = model.verts[i*3+2];
+    const rx = vx * cosA + vz * sinA;
+    const rz = vz * cosA - vx * sinA;
+    px.push(Math.round(cx + rx * scale));
+    py.push(Math.round(cy - (vy * cosT - rz * sinT) * scale));
+  }
+  // Hard bound, mirroring setClipRect() in the firmware: whatever the
+  // projection produces, it stays inside its own tile.
+  g.save();
+  g.beginPath();
+  g.rect(x, y, w, h);
+  g.clip();
+  g.strokeStyle = colour;
+  g.lineWidth = 1;
+  g.beginPath();
+  for (let e = 0; e < model.edges.length; e += 2) {
+    const a = model.edges[e], b = model.edges[e+1];
+    g.moveTo(px[a] + 0.5, py[a] + 0.5);
+    g.lineTo(px[b] + 0.5, py[b] + 0.5);
+  }
+  g.stroke();
+  g.restore();
+}
+
+// A card's colour is its role while all is well -- blue for a measured load,
+// purple for flow and for the schematic -- and its status when it is not:
+// amber at caution, brick at critical.
+const PANEL_FIELD = [C.purple, C.blue, C.blue, C.blue, C.purple, C.blue, C.purple];
+
+function tileField(index, level) {
+  if (level === 'caution') return C.amber;
+  if (level === 'critical') return C.brick;
+  if (level === 'unknown') return C.dim;   // an unlit panel, not a confident zero
+  return PANEL_FIELD[index];
+}
+
+function drawWireframeTile(x, y) {
+  const model = hostWireframe();
+  const field = PANEL_FIELD[SCHEMATIC_PANEL];
+  rect(x, y, TILE_W, TILE_H, field);
+  tileBand(x, y, TILE_W, 'SCH', TILE_INDEX[SCHEMATIC_PANEL], field);
+  drawWireframe(x + 2, y + TILE_BAND_H, TILE_W - 4, TILE_H - TILE_BAND_H - 2, model,
+    C.white, wireframeAngle);
+}
+
+function drawTile(slot) {
+  const x = TILE_X[slot % 2], y = TILE_Y[Math.floor(slot / 2)];
+  const index = panelAt(slot);
+  if (index < 0) {
+    // A short page leaves its last slot empty rather than padding it.
+    rect(x, y, TILE_W, TILE_H, C.black);
+    return;
+  }
   const metric = TILE_METRIC[index];
-  const x = TILE_X[index % 3], y = TILE_Y[Math.floor(index / 3)];
+  if (index === SCHEMATIC_PANEL) {
+    rect(x, y, TILE_W, TILE_H, C.black);
+    drawWireframeTile(x, y);
+    return;
+  }
   const value = metricValue(metric);
   const blank = value === null || value === undefined || Number.isNaN(value);
-  const ratio = ratioOf(value, METRIC_MAX[metric]);
-  const hue = tileHue(metric);
+  const level = blank ? 'unknown'
+    : !metricHasCeiling(metric) ? 'calm'
+    : meterLevel(ratioOf(value, METRIC_MAX[metric]));
 
-  slabCoded(x, y, TILE_W, 11, TILE_CODE[index], TILE_INDEX[index], hue);
-  rect(x, y + 12, TILE_W, 19, C.black);
-  tracked(metricText(metric), x + 3, y + 14, blank ? C.grid : C.pale, 2, 7);
-  segments(x + 2, y + 33, TILE_W - 4, 8, ratio, hue, 10);
-  trace(x + 2, y + 44, TILE_W - 4, 32, metric, hue, true);
+  // The card is the field and its ink is white, or black on the light amber.
+  const field = tileField(index, level);
+  const ink = inkOn(field);
+  rect(x, y, TILE_W, TILE_H, field);
+  // Brick alone is one step from amber, and this is the one state that must
+  // not be mistaken for anything else, so it also takes a white frame.
+  if (level === 'critical') {
+    g.strokeStyle = C.white; g.lineWidth = 1;
+    g.strokeRect(x + 0.5, y + 0.5, TILE_W - 1, TILE_H - 1);
+  }
+
+  tileBand(x, y, TILE_W, TILE_CODE[index], TILE_INDEX[index], field);
+
+  const reading = metricText(metric);
+  const size = fittingSize(reading, TILE_W - 8, 3);
+  tracked(reading, x + 4, y + TILE_BAND_H + 2 + Math.floor((24 - CHAR_H * size) / 2),
+    blank ? C.grid : ink, size, 8);
+  trace(x + 2, y + TILE_BAND_H + 28, TILE_W - 4, TILE_H - TILE_BAND_H - 30,
+    metric, ink, quietOn(field), field, true);
+}
+
+// The page indicator: a filled cell, because it is the one control up here
+// and reverse video is how this panel says so.
+function drawPager() {
+  const label = `${dashboardPage + 1}/${PAGE_COUNT}`;
+  const w = trackedWidth(label) + 6;
+  slab(W - w, SUBTITLE_Y - 2, w, TEXT_H + 2, label, viewHue());
 }
 
 function dashboardSummary() {
@@ -558,21 +858,22 @@ function dashboardSummary() {
   const diag = state.diagnostics;
   if (diag) {
     const d = diag.summary;
-    const colour = (d.fail > 0) ? C.red : (d.warn > 0) ? C.amber : C.green;
+    const colour = (d.fail > 0) ? C.red : (d.warn > 0) ? C.amber : C.pale;
     verdictBar(SUMMARY_Y,
-      `${devices} DEV   ${d.pass || 0} PASS   ${d.warn || 0} WARN   ${d.fail || 0} FAIL`,
+      `${devices} DEV ${d.warn || 0} WARN ${d.fail || 0} FAIL`,
       colour);
     return;
   }
   verdictBar(SUMMARY_Y,
-    devices > 0 ? `${devices} DEV   DIAGNOSTIC PENDING` : 'AWAITING INVENTORY', C.grid);
+    devices > 0 ? `${devices} DEV  DGN PENDING` : 'AWAITING INVENTORY', C.grid);
 }
 
 function drawDashboard() {
-  header('SYSTEM INSPECTOR');
+  header('SYSTEM');
   subtitle(dashboardSubtitle(),
-    state.health.length ? C.amber : probeOffered() ? C.yellow : C.pale);
-  for (let i = 0; i < 6; i++) drawTile(i);
+    state.health.length ? C.amber : probeOffered() ? C.green : C.pale);
+  drawPager();
+  for (let i = 0; i < TILES_PER_PAGE; i++) drawTile(i);
   dashboardSummary();
   drawNav();
 }
@@ -589,14 +890,21 @@ function drawDetail() {
 
   const value = metricValue(metric);
   const blank = value === null || value === undefined || Number.isNaN(value);
-  const ratio = ratioOf(value, METRIC_MAX[metric]);
-  const hue = blank ? C.grid : meterColour(ratio);
+  const ceiling = metricHasCeiling(metric);
+  const ratio = ratioOf(value, metricScale(metric));
+  const hue = blank ? C.grid
+    : !ceiling ? C.purple
+    : meterColour(ratioOf(value, METRIC_MAX[metric]));
 
-  slabCoded(4, CONTENT_Y, 140, 11, METRIC_CODE[metric], METRIC_UNIT[metric], hue);
-  tracked(metricText(metric), 6, CONTENT_Y + 16, blank ? C.grid : C.pale, 3, 6);
-  segments(152, CONTENT_Y + 2, 164, 38, ratio, hue, 16);
-  brackets(150, CONTENT_Y, 168, 42, shade(hue, 3, 5), 7);
-  trace(4, CONTENT_Y + 50, 312, 86, metric, hue, true);
+  slabCoded(4, CONTENT_Y, 140, TILE_BAND_H, METRIC_CODE[metric],
+    METRIC_UNIT[metric], hue);
+  const reading = metricText(metric);
+  tracked(reading, 6, CONTENT_Y + TILE_BAND_H + 4, blank ? C.grid : C.white,
+    fittingSize(reading, 136, 4), 8);
+  segments(152, CONTENT_Y + 2, 164, 38, ratio, glow(hue), 16);
+  brackets(150, CONTENT_Y, 168, 42, shade(glow(hue), 3, 5), 7);
+  trace(4, CONTENT_Y + 56, 312, 52, metric, glow(hue), shade(glow(hue), 2, 5),
+    C.black, true);
 
   const series = state.series[metric].filter(
     v => v !== null && v !== undefined && !Number.isNaN(v));
@@ -604,19 +912,23 @@ function drawDetail() {
   if (series.length) {
     const low = Math.min(...series), high = Math.max(...series);
     const average = series.reduce((a, b) => a + b, 0) / series.length;
-    line = `LOW ${low.toFixed(1)}    AVG ${average.toFixed(1)}    HIGH ${high.toFixed(1)}`;
+    // 22 characters is the whole bar at body size. For a link the average and
+    // the peak are what matter; the floor is nearly always zero.
+    line = ceiling
+      ? `MIN ${low.toFixed(0)} AVG ${average.toFixed(0)} MAX ${high.toFixed(0)}`
+      : `AVG ${humanBytes(average)}  MAX ${humanBytes(high)}`;
   }
-  verdictBar(CONTENT_Y + 142, line, hue);
+  verdictBar(CONTENT_Y + 114, line, hue);
 
   const m = state.metrics;
   let extra = '';
-  if (metric === 'NETWORK') extra = `RX ${humanBytes(m.net_rx_bps)}/s    TX ${humanBytes(m.net_tx_bps)}/s`;
-  else if (metric === 'DISK_IO') extra = `READ ${humanBytes(m.disk_read_bps)}/s    WRITE ${humanBytes(m.disk_write_bps)}/s`;
-  else if (metric === 'MEMORY') extra = `${humanBytes(m.mem_used_b)} OF ${humanBytes(m.mem_total_b)}    SWAP ${(m.swap_pct ?? 0).toFixed(0)}%`;
-  else if (metric === 'DISK') extra = `${humanBytes(m.disk_used_b)} OF ${humanBytes(m.disk_total_b)} USED`;
-  else if (metric === 'CPU') extra = `LOAD ${(m.load_1m ?? 0).toFixed(2)}    ${(m.cpu_freq_mhz ?? 0).toFixed(0)} MHZ    ${m.procs ?? -1} PROC`;
+  if (metric === 'NETWORK') extra = `RX ${humanBytes(m.net_rx_bps)} TX ${humanBytes(m.net_tx_bps)}`;
+  else if (metric === 'DISK_IO') extra = `RD ${humanBytes(m.disk_read_bps)} WR ${humanBytes(m.disk_write_bps)}`;
+  else if (metric === 'MEMORY') extra = `${humanBytes(m.mem_used_b)}/${humanBytes(m.mem_total_b)} SWAP ${(m.swap_pct ?? 0).toFixed(0)}%`;
+  else if (metric === 'DISK') extra = `${humanBytes(m.disk_used_b)}/${humanBytes(m.disk_total_b)} USED`;
+  else if (metric === 'CPU') extra = `LOAD ${(m.load_1m ?? 0).toFixed(2)} ${(m.cpu_freq_mhz ?? 0).toFixed(0)}MHZ`;
   else if (metric === 'BATTERY') extra = m.battery_plugged ? 'ON AC / CHARGING' : 'ON BATTERY';
-  if (extra) clipped(extra, 5, CONTENT_Y + 158, 52 * CHAR_W, C.cyan);
+  if (extra) clipped(extra, 5, CONTENT_Y + 138, 52 * CHAR_W, C.pale);
   drawNav();
 }
 
@@ -639,17 +951,17 @@ function worstStatus(items) {
 // A status tab at the left edge, the label, a right-aligned figure, and a rule.
 function listRow(y, height, tab, label, right, rightColour, trackLabel) {
   rect(4, y, 5, height - 4, tab);
-  const top = y + Math.floor((height - 4 - CHAR_H) / 2);
-  if (trackLabel) tracked(label, 15, top, C.pale, 1, 33);
+  const top = y + Math.floor((height - 4 - TEXT_H) / 2);
+  if (trackLabel) tracked(label, 15, top, C.pale, TEXT, 33);
   else clipped(label, 15, top, 48 * CHAR_W, C.pale);
-  if (right) tracked(right, W - 6 - trackedWidth(right), top, rightColour, 1, 8);
-  hline(4, y + height - 3, W - 8, shade(accent(), 1, 4));
+  if (right) tracked(right, W - 6 - trackedWidth(right), top, rightColour, TEXT, 8);
+  hline(4, y + height - 3, W - 8, shade(viewInk(), 1, 4));
 }
 
 // An empty-state notice: corner ticks and one tracked line, no box.
 function notice(label, colour) {
   brackets(4, CONTENT_Y, W - 8, 40, colour);
-  tracked(label, 14, CONTENT_Y + 16, colour, 1, 36);
+  tracked(label, 14, CONTENT_Y + 16, colour, TEXT, 36);
 }
 
 function drawDeviceGroups() {
@@ -657,7 +969,7 @@ function drawDeviceGroups() {
   header('CONNECTED');
   subtitle(`${totalDevices()} DEVICES / ${groups.length} CATEGORIES`);
   if (!groups.length) {
-    notice('NO INVENTORY - TAP RESCAN', C.amber);
+    notice('NO INVENTORY YET', viewInk());
     drawNav();
     return;
   }
@@ -667,7 +979,7 @@ function drawDeviceGroups() {
     if (index >= groups.length) break;
     const group = state.groups[groups[index]];
     listRow(CONTENT_Y + row * ROW_H, ROW_H, deviceColour(worstStatus(group.items)),
-      GROUP_TITLES[groups[index]], String(group.items.length), C.cyan, true);
+      GROUP_TITLES[groups[index]], String(group.items.length), viewInk(), true);
   }
   pageCounter(state.scroll + 1, Math.min(state.scroll + rows, groups.length), groups.length);
   drawNav();
@@ -689,9 +1001,9 @@ function drawDeviceList() {
     rect(4, y, 5, DEVICE_ROW_H - 5, deviceColour(device.status));
     // Names and bus details are data, not labels: left untracked so a
     // 40-character descriptor still fits across the panel.
-    clipped(device.name, 15, y + 2, 50 * CHAR_W, C.pale);
-    clipped(device.detail, 15, y + 12, 50 * CHAR_W, C.muted);
-    hline(4, y + DEVICE_ROW_H - 3, W - 8, shade(C.cyan, 1, 4));
+    clipped(device.name, 15, y + 1, 50 * CHAR_W, C.white);
+    small(device.detail, 15, y + 20, 50 * CHAR_W, C.muted);
+    hline(4, y + DEVICE_ROW_H - 3, W - 8, shade(viewInk(), 1, 4));
   }
   pageCounter(state.scroll + 1, Math.min(state.scroll + rows, group.items.length),
     group.items.length);
@@ -708,24 +1020,24 @@ function drawDiagnostics() {
   const diag = state.diagnostics;
   header('DIAGNOSTIC');
   if (!diag) {
-    subtitle('NO SWEEP YET', C.amber);
-    notice('TAP RUN TO SWEEP HOST', C.amber);
+    subtitle('NO SWEEP YET', viewInk());
+    notice('TAP RUN TO SWEEP', viewInk());
     drawNav();
     return;
   }
   const d = diag.summary;
-  subtitle(`${d.pass || 0} PASS  ${d.warn || 0} WARN  ${d.fail || 0} FAIL  ${d.skip || 0} SKIP`);
+  subtitle(`${d.pass || 0} OK ${d.warn || 0} WARN ${d.fail || 0} FAIL`);
 
-  const colour = (d.fail > 0) ? C.red : (d.warn > 0) ? C.amber : C.green;
-  slab(4, CONTENT_Y, W - 8, 12, null, colour);
-  tracked(`SCORE ${d.score}`, 8, CONTENT_Y + 2, C.black, 1, 14);
+  const colour = (d.fail > 0) ? C.brick : (d.warn > 0) ? C.amber : viewHue();
+  slab(4, CONTENT_Y, W - 8, TEXT_H + 4, null, colour);
+  tracked(`SCORE ${d.score}`, 8, CONTENT_Y + 2, inkOn(colour), TEXT, 14);
   const verdict = String(d.verdict || '').toUpperCase();
-  tracked(verdict, W - 12 - trackedWidth(verdict), CONTENT_Y + 2, C.black, 1, 8);
+  tracked(verdict, W - 12 - trackedWidth(verdict), CONTENT_Y + 2, inkOn(colour), TEXT, 8);
 
   const checks = visibleChecks();
   const top = listTop();
   if (!checks.length) {
-    tracked('NOTHING TO WORRY ABOUT', 14, top + 12, C.green, 1, 36);
+    tracked('ALL CLEAR', 14, top + 12, C.pale, TEXT, 36);
     drawNav();
     return;
   }
@@ -735,10 +1047,10 @@ function drawDiagnostics() {
     if (index >= checks.length) break;
     const check = checks[index];
     const y = top + row * CHECK_ROW_H;
-    slab(4, y, 38, 11, check.status.toUpperCase(), checkColour(check.status));
-    clipped(check.title, 48, y + 2, 44 * CHAR_W, C.pale);
-    clipped(check.detail, 48, y + 12, 44 * CHAR_W, C.muted);
-    hline(4, y + CHECK_ROW_H - 3, W - 8, shade(C.magenta, 1, 4));
+    slab(4, y, 62, TEXT_H + 2, check.status.toUpperCase(), checkColour(check.status));
+    clipped(check.title, 72, y + 1, 40 * CHAR_W, C.white);
+    small(check.detail, 72, y + 20, 41 * CHAR_W, C.muted);
+    hline(4, y + CHECK_ROW_H - 3, W - 8, shade(viewInk(), 1, 4));
   }
   pageCounter(state.scroll + 1, Math.min(state.scroll + rows, checks.length),
     checks.length, state.problemsOnly ? ' ISS' : '');
@@ -746,35 +1058,37 @@ function drawDiagnostics() {
 }
 
 function drawSelf() {
-  header('THIS DISPLAY');
-  subtitle(`${SELF.chip} REV${SELF.rev} / ${SELF.cores} CORES / ${SELF.mhz} MHZ`);
+  header('DISPLAY');
+  subtitle(`${SELF.chip} ${SELF.cores}C ${SELF.mhz}M`);
   let y = CONTENT_Y;
-  const put = (line, colour = C.pale, step = 10) => {
-    clipped(line, 7, y, 52 * CHAR_W, colour);
+  // This screen keeps the compact face: eighteen lines of reference dump
+  // would need three pages of scrolling at body size.
+  const put = (line, colour = C.pale, step = 9) => {
+    clipped(line, 7, y, 52 * CHAR_W, colour, 1);
     y += step;
   };
 
-  y = sectionSlab(y, 'SILICON', C.blue);
+  y = sectionSlab(y, 'SILICON', viewHue());
   put(`FLASH ${humanBytes(SELF.flash)}   PSRAM ${SELF.psram ? humanBytes(SELF.psram) : 'none'}`);
   put(`MAC ${SELF.mac}   SDK ${SELF.sdk}`, C.muted);
-  put(`LAST RESET ${SELF.reset}`, C.muted, 12);
+  put(`LAST RESET ${SELF.reset}`, C.muted, 11);
 
-  y = sectionSlab(y, 'MEMORY', C.blue);
+  y = sectionSlab(y, 'MEMORY', viewHue());
   put(`HEAP ${humanBytes(SELF.heapFree)} of ${humanBytes(SELF.heapTotal)}, block ${humanBytes(SELF.heapBlock)}`);
-  put(`SKETCH ${humanBytes(SELF.sketchUsed)} used, ${humanBytes(SELF.sketchFree)} free`, C.pale, 12);
+  put(`SKETCH ${humanBytes(SELF.sketchUsed)} used, ${humanBytes(SELF.sketchFree)} free`, C.pale, 11);
 
-  y = sectionSlab(y, 'STORAGE / LINK', C.blue);
+  y = sectionSlab(y, 'STORAGE / LINK', viewHue());
   if (SELF.sdPresent) {
-    put(`SD ${SELF.sdType} card ${humanBytes(SELF.sdBytes)}, ${humanBytes(SELF.sdUsed)} used`, C.green);
+    put(`SD ${SELF.sdType} card ${humanBytes(SELF.sdBytes)}, ${humanBytes(SELF.sdUsed)} used`, C.pale);
   } else {
     put('SD  not present - logging disabled', C.amber);
   }
   put(`${state.link.state} v${state.link.version}  ${state.link.snapshots} snap  ` +
-    `${state.link.bad} bad  ${humanBytes(state.link.bytes)}`, linkColour(), 12);
+    `${state.link.bad} bad  ${humanBytes(state.link.bytes)}`, linkColour(), 11);
 
-  y = sectionSlab(y, 'I2C BUS', C.blue);
+  y = sectionSlab(y, 'I2C BUS', viewHue());
   if (!state.i2c) {
-    put('TAP SCAN TO PROBE GPIO22/27', C.cyan);
+    put('TAP SCAN TO PROBE GPIO22/27', viewInk());
   } else if (!state.i2c.length) {
     put('nothing answered on GPIO22/27', C.muted);
   } else {
@@ -796,7 +1110,7 @@ const MENU_CODES = ['DEV', 'DGN', 'PRB', 'LOG', 'COM', 'EVT', 'SYS'];
 // on the whole panel, and also the most forgiving touch target it can offer.
 function drawMenu() {
   header('COMMAND');
-  subtitle('ASK THE HOST FOR A FRESH SCAN');
+  subtitle('ASK HOST TO RESCAN');
   MENU_ROWS.forEach((label, row) => {
     const y = CONTENT_Y + row * ROW_H;
     let enabled = true;
@@ -805,49 +1119,49 @@ function drawMenu() {
     if (enabled) {
       // The probe is most useful when nothing else works, so it keeps its own
       // colour and is never greyed out.
-      slabCoded(4, y, W - 8, ROW_H - 4, label, MENU_CODES[row], row === 2 ? C.yellow : C.green);
+      slabCoded(4, y, W - 8, ROW_H - 4, label, MENU_CODES[row], row === 2 ? C.green : viewHue());
     } else {
       // Disabled rows are drawn, not hidden: the operator should see that the
       // command exists and know why it is unavailable.
       rect(4, y, W - 8, ROW_H - 4, C.dim);
-      const top = y + Math.floor((ROW_H - 4 - CHAR_H) / 2);
-      tracked(label, 7, top, C.grid, 1, 30);
-      tracked(MENU_CODES[row], W - 11 - trackedWidth(MENU_CODES[row]), top, C.grid, 1, 4);
+      const top = y + Math.floor((ROW_H - 4 - TEXT_H) / 2);
+      tracked(label, 7, top, C.grid, TEXT, 30);
+      tracked(MENU_CODES[row], W - 11 - trackedWidth(MENU_CODES[row]), top, C.grid, TEXT, 4);
     }
   });
   if (state.events.length) {
     const latest = state.events[state.events.length - 1];
-    clipped(`LAST CHANGE  ${latest.attached ? '+' : '-'} ${latest.name}`,
-      5, CONTENT_Y + MENU_ROWS.length * ROW_H + 6, 52 * CHAR_W,
-      latest.attached ? C.green : C.amber);
+    small(`LAST CHANGE  ${latest.attached ? '+' : '-'} ${latest.name}`,
+      5, CONTENT_Y + MENU_ROWS.length * ROW_H + 3, 52 * CHAR_W,
+      latest.attached ? viewInk() : shade(viewInk(), 3, 5));
   }
   drawNav();
 }
 
 function drawEvents() {
-  header('DEVICE CHANGES');
-  subtitle('ATTACH AND DETACH NOTICES');
+  header('CHANGES');
+  subtitle('ATTACH / DETACH');
   if (!state.events.length) {
-    notice('NOTHING HAS CHANGED YET', C.green);
+    notice('NO CHANGES YET', C.pale);
     drawNav();
     return;
   }
   state.events.slice().reverse().forEach((entry, index) => {
-    const y = CONTENT_Y + index * 21;
-    if (y > CONTENT_BOTTOM - 20) return;
-    slab(4, y, 18, 11, entry.attached ? '+' : '-', entry.attached ? C.green : C.amber);
-    clipped(entry.name, 28, y + 2, 48 * CHAR_W, C.pale);
-    clipped(entry.group, 28, y + 11, 48 * CHAR_W, C.muted);
+    const y = CONTENT_Y + index * 28;
+    if (y > CONTENT_BOTTOM - 26) return;
+    slab(4, y, 22, TEXT_H + 2, entry.attached ? '+' : '-', entry.attached ? viewHue() : shade(viewHue(), 3, 5));
+    clipped(entry.name, 32, y + 1, 46 * CHAR_W, C.white);
+    small(entry.group, 32, y + 19, 46 * CHAR_W, C.muted);
   });
   drawNav();
 }
 
 function drawHistory() {
   header('SESSIONS');
-  subtitle('TAP A CAPTURE TO REPLAY IT');
+  subtitle('TAP A CAPTURE');
   if (!state.sessions.length) {
-    brackets(4, CONTENT_Y, W - 8, 40, C.blue);
-    tracked('NO SAVED SESSIONS YET', 14, CONTENT_Y + 16, C.pale, 1, 36);
+    brackets(4, CONTENT_Y, W - 8, 40, viewInk());
+    tracked('NO SESSIONS YET', 14, CONTENT_Y + 16, C.pale, TEXT, 36);
     drawNav();
     return;
   }
@@ -855,7 +1169,7 @@ function drawHistory() {
   for (let row = 0; row < rows; row++) {
     const index = state.scroll + row;
     if (index >= state.sessions.length) break;
-    listRow(CONTENT_Y + row * ROW_H, ROW_H, C.blue, state.sessions[index], null,
+    listRow(CONTENT_Y + row * ROW_H, ROW_H, viewHue(), state.sessions[index], null,
       C.pale, false);
   }
   pageCounter(state.scroll + 1, Math.min(state.scroll + rows, state.sessions.length),
@@ -864,26 +1178,26 @@ function drawHistory() {
 }
 
 function drawSettings() {
-  header('WI-FI / RESEARCH');
-  subtitle('CREDENTIALS NEVER LEAVE THIS DEVICE');
+  header('NETWORK');
+  subtitle('PASSWORDS STAY HERE');
   let y = CONTENT_Y;
-  y = sectionSlab(y, 'NETWORK', C.cyan);
-  clipped('offline - logging still active', 7, y, 52 * CHAR_W, C.pale);
+  y = sectionSlab(y, 'NETWORK', viewHue());
+  small('offline - logging still active', 7, y, 52 * CHAR_W, C.pale);
   y += 12;
-  y = sectionSlab(y, 'HOST MODEL', C.cyan);
-  clipped(state.host && state.host.model ? state.host.model : 'not supplied',
+  y = sectionSlab(y, 'HOST MODEL', viewHue());
+  small(state.host && state.host.model ? state.host.model : 'not supplied',
     7, y, 52 * CHAR_W, C.pale);
   y += 12;
-  y = sectionSlab(y, 'LATEST RESEARCH', C.cyan);
+  y = sectionSlab(y, 'LATEST RESEARCH', viewHue());
   const lines = [
     'Research is never automatic. Tapping',
-    'LOOKUP sends only the reported model',
+    'INFO sends only the reported model',
     'name to a public documentation endpoint,',
     'and nothing else leaves the device.',
   ];
   for (const line of lines) {
     if (y >= CONTENT_BOTTOM - 8) break;
-    clipped(line, 7, y, 52 * CHAR_W, C.pale);
+    small(line, 7, y, 52 * CHAR_W, C.pale);
     y += 10;
   }
   drawNav();
@@ -1046,7 +1360,7 @@ const TIER_DETAIL = {
   TRAFFIC: 'something is transmitting on this cable',
   AGENT: 'the inspector agent is running on the host',
 };
-const TIER_COLOUR = { POWER: C.green, HOST: C.red, TRAFFIC: C.amber, AGENT: C.cyan };
+const TIER_COLOUR = { POWER: C.green, HOST: C.red, TRAFFIC: C.amber, AGENT: C.green };
 
 function probeRenderLines(report) {
   const bytes = report.bytes;
@@ -1083,51 +1397,86 @@ function drawProbe() {
   header('PORT PROBE');
   const report = analyseProbe();
   subtitle(report.openedBaud === 115200
-    ? 'LISTENING AT 115200 BAUD'
-    : `LISTENING AT ${report.openedBaud} BAUD (DETECTED)`);
+    ? '115200 BAUD'
+    : `${report.openedBaud} BAUD DETECTED`);
 
   let y = CONTENT_Y;
   verdictBar(y, TIER_LABEL[report.tier], TIER_COLOUR[report.tier]);
-  y += 12;
-  clipped(TIER_DETAIL[report.tier], 5, y, 52 * CHAR_W, C.muted);
+  y += TEXT_H + 6;
+  small(TIER_DETAIL[report.tier], 5, y, 52 * CHAR_W, C.muted);
   y += 11;
 
-  clipped(`${humanBytes(report.totalBytes)} IN   ${report.bytesPerSecond} B/s   ${report.totalLines} LINES`,
+  small(`${humanBytes(report.totalBytes)} IN   ${report.bytesPerSecond} B/s   ${report.totalLines} LINES`,
     5, y, 52 * CHAR_W, report.totalBytes > 0 ? C.pale : C.grid);
   y += 10;
 
   if (report.hostReset) {
-    clipped(`PORT OPENED ${report.resetAfterMs}ms AFTER POWER-UP  BOOT ${report.bootCount}`,
+    small(`PORT OPENED ${report.resetAfterMs}ms AFTER POWER-UP  BOOT ${report.bootCount}`,
       5, y, 52 * CHAR_W, C.red);
   } else if (report.burstPeriodMs) {
-    clipped(`BURSTS EVERY ${report.burstPeriodMs}ms   ${report.printablePercent}% PRINTABLE`,
+    small(`BURSTS EVERY ${report.burstPeriodMs}ms   ${report.printablePercent}% PRINTABLE`,
       5, y, 52 * CHAR_W, C.pale);
   } else {
-    clipped(`QUIET 0s   ${report.printablePercent}% PRINTABLE   ${report.nullPercent}% NULL`,
+    small(`QUIET 0s   ${report.printablePercent}% PRINTABLE   ${report.nullPercent}% NULL`,
       5, y, 52 * CHAR_W, C.muted);
   }
   y += 13;
 
-  if (!report.guesses.length) { clipped('nothing to identify yet', 5, y, 52 * CHAR_W, C.grid); y += 12; }
+  if (!report.guesses.length) { small('nothing to identify yet', 5, y, 52 * CHAR_W, C.grid); y += 12; }
   report.guesses.forEach((guess, i) => {
-    const hue = i === 0 ? C.yellow : shade(C.yellow, 3, 5);
-    clipped(guess.name, 5, y, 34 * CHAR_W, i === 0 ? C.pale : C.muted);
+    const hue = i === 0 ? C.green : shade(C.green, 3, 5);
+    small(guess.name, 5, y, 34 * CHAR_W, i === 0 ? C.pale : C.muted);
     const pct = `${guess.confidence}%`;
-    clipped(pct, W - 5 - pct.length * CHAR_W, y, 6 * CHAR_W, hue);
+    small(pct, W - 5 - pct.length * CHAR_W, y, 6 * CHAR_W, hue);
     segments(220, y + 1, 60, 6, guess.confidence / 100, hue, 10);
     y += 11;
   });
   y += 2;
 
   const view = probeRenderLines(report);
-  hline(4, y, W - 8, shade(C.yellow, 1, 3));
+  hline(4, y, W - 8, shade(C.green, 1, 3));
   y += 3;
-  if (!view.rows.length) clipped('no bytes captured', 7, y, 52 * CHAR_W, C.grid);
+  if (!view.rows.length) small('no bytes captured', 7, y, 52 * CHAR_W, C.grid);
   for (const line of view.rows) {
     if (y >= CONTENT_BOTTOM - 8) break;
-    clipped(line, 7, y, 52 * CHAR_W, view.hex ? C.cyan : C.pale);
+    small(line, 7, y, 52 * CHAR_W, view.hex ? C.green : C.pale);
     y += 9;
   }
+  drawNav();
+}
+
+// The schematic's own screen: the same model, six times the area. The
+// firmware cannot sprite a field this size -- 196 x 156 x 2 is 61 KB with no
+// PSRAM -- so there it erases the previous frame edge by edge. Here the whole
+// canvas is redrawn each frame, so this just draws it.
+const SCHEMA_W = 200, SCHEMA_X = (W - SCHEMA_W) / 2;
+const SCHEMA_Y = CONTENT_Y + 2, SCHEMA_H = 100;
+const FACT_Y = SCHEMA_Y + SCHEMA_H + 4, FACT_STEP = 18;
+
+// One fact to a line, full width. Stacked beside the model instead, a value
+// got nine characters before the tilde, which is no use on the one screen
+// whose job is to say what the machine is.
+function drawFact(y, code, value) {
+  tracked(code, 4, y, viewInk(), TEXT, 5);
+  clipped(value || 'UNREPORTED', 4 + 5 * trackAdvance(TEXT), y,
+    42 * CHAR_W, C.pale);
+}
+
+function drawSchematic() {
+  const model = hostWireframe();
+  const host = state.host || {};
+  header('SCHEMATIC');
+  subtitle(state.host
+    ? `${model.label}  ${model.edges.length / 2} EDGES`
+    : 'NO HOST REPORTING', state.host ? viewInk() : C.grid);
+
+  rect(SCHEMA_X, SCHEMA_Y, SCHEMA_W, SCHEMA_H, PANEL_FIELD[SCHEMATIC_PANEL]);
+  drawWireframe(SCHEMA_X, SCHEMA_Y, SCHEMA_W, SCHEMA_H, model, C.white,
+    wireframeAngle);
+
+  drawFact(FACT_Y, 'MAKE', host.vendor);
+  drawFact(FACT_Y + FACT_STEP, 'MODL', host.model);
+  drawFact(FACT_Y + FACT_STEP * 2, 'FORM', host.chassis);
   drawNav();
 }
 
@@ -1137,7 +1486,7 @@ function draw() {
     DASHBOARD: drawDashboard, DETAIL: drawDetail, DEVICE_GROUPS: drawDeviceGroups,
     DEVICE_LIST: drawDeviceList, DIAGNOSTICS: drawDiagnostics, SELF: drawSelf,
     HISTORY: drawHistory, MENU: drawMenu, EVENTS: drawEvents, SETTINGS: drawSettings,
-    PROBE: drawProbe,
+    PROBE: drawProbe, SCHEMATIC: drawSchematic,
   }[state.view] || drawDashboard)();
 }
 
@@ -1153,12 +1502,20 @@ function navHit(x, y) {
   return -1;
 }
 
+// Returns the panel under the point, not the slot.
 function tileHit(x, y) {
-  for (let i = 0; i < 6; i++) {
-    const tx = TILE_X[i % 3], ty = TILE_Y[Math.floor(i / 3)];
-    if (x >= tx && x < tx + TILE_W && y >= ty && y < ty + TILE_H) return i;
+  for (let slot = 0; slot < TILES_PER_PAGE; slot++) {
+    const tx = TILE_X[slot % 2], ty = TILE_Y[Math.floor(slot / 2)];
+    if (x >= tx && x < tx + TILE_W && y >= ty && y < ty + TILE_H) {
+      return panelAt(slot);
+    }
   }
   return -1;
+}
+
+// The page indicator is a button, right of the subtitle row.
+function pagerHit(x, y) {
+  return y >= SUBTITLE_Y - 4 && y < CONTENT_Y && x >= W - 46;
 }
 
 function rowHit(y, rowHeight, rows) {
@@ -1183,6 +1540,10 @@ function listCount() {
   }
 }
 
+function onSchematicTouch(nav) {
+  if (nav === 0) goTo('DASHBOARD');
+}
+
 function rowHeightFor() {
   if (state.view === 'DEVICE_LIST') return DEVICE_ROW_H;
   if (state.view === 'DIAGNOSTICS') return CHECK_ROW_H;
@@ -1200,8 +1561,16 @@ function onTouch(x, y) {
   const nav = navHit(x, y);
   switch (state.view) {
     case 'DASHBOARD': {
+      if (pagerHit(x, y)) {
+        dashboardPage = (dashboardPage + 1) % PAGE_COUNT;
+        draw();
+        return;
+      }
       if (probeOffered() && y >= SUBTITLE_Y - 4 && y < CONTENT_Y) { goTo('PROBE'); return; }
       const tile = tileHit(x, y);
+      // A tap on a chart opens that chart, so a tap on the schematic opens
+      // the schematic -- large, on its own screen.
+      if (tile === SCHEMATIC_PANEL) { goTo('SCHEMATIC'); return; }
       if (tile >= 0) { state.metric = TILE_METRIC[tile]; goTo('DETAIL'); return; }
       if (nav === 0) goTo('DEVICE_GROUPS');
       else if (nav === 1) goTo('DIAGNOSTICS');
@@ -1267,6 +1636,7 @@ function onTouch(x, y) {
       else if (row === 6 && state.reviewing) { state.reviewing = false; goTo('DASHBOARD'); }
       return;
     }
+    case 'SCHEMATIC': onSchematicTouch(nav); return;
     case 'PROBE': {
       if (nav === 0) {
         // Leaving the probe restores the agent's baud rate, as the firmware does.
@@ -1404,6 +1774,16 @@ document.getElementById('file').addEventListener('change', event => {
   reader.onload = () => loadCapture(String(reader.result), file.name);
   reader.readAsText(file);
 });
+
+// The schematic turns on its own clock -- 90 ms in the firmware too.
+setInterval(() => {
+  if (state.view !== 'DASHBOARD' && state.view !== 'SCHEMATIC') return;
+  // A degree and a half per 90 ms frame: twenty seconds a revolution.
+  wireframeAngle += 0.0275;
+  if (wireframeAngle > Math.PI * 2) wireframeAngle -= Math.PI * 2;
+  if (state.view === 'SCHEMATIC') draw();
+  else if (dashboardPage === 0) drawTile(SCHEMATIC_PANEL % TILES_PER_PAGE);
+}, 90);
 
 // Nudge the live values so the traces move, the way a 1 Hz agent would.
 setInterval(() => {

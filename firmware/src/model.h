@@ -22,6 +22,7 @@ enum class View : uint8_t {
   EVENTS,
   SETTINGS,
   PROBE,
+  SCHEMATIC,
 };
 
 enum class Metric : uint8_t {
@@ -165,9 +166,16 @@ struct Link {
 const char* metricLabel(Metric metric);
 const char* metricUnit(Metric metric);
 float metricMaximum(Metric metric);
+bool metricHasCeiling(Metric metric);
+float metricScale(Metric metric, const Series& series, float value);
 float metricValue(const Metrics& metrics, Metric metric);
 float safeRatio(float value, float maximum);
+// How alarming a reading is. CALM draws a black tile with amber structure;
+// CAUTION and CRITICAL fill the whole tile so it reads across a room.
+enum class Level : uint8_t { CALM, CAUTION, CRITICAL, UNKNOWN };
+
 uint16_t meterColour(float ratio);
+Level meterLevel(float ratio);
 
 // Copies `src` into a fixed field, always NUL terminated, never overrunning.
 void setField(char* destination, size_t size, const char* src);

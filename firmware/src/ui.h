@@ -9,11 +9,35 @@
 void uiBegin();
 
 // Repaints the current view from scratch. Call on any view or selection change.
+// Allocates the off-screen tile surface. Call once, after lcd.init().
+void uiBeginGraphics();
+
 void uiRender();
+
+// The schematic tile: which slot it occupies, and the slow rotation that
+// makes it worth looking at.
+bool uiWireframeTile(int index);
+int uiSchematicSlotIndex();
+bool uiSchematicVisible();
+bool uiPagerHit(int x, int y);
+void uiNextDashboardPage();
+void uiDashboardPage(int& page, int& count);
+void uiAdvanceWireframe();
+void uiRefreshSchematic();
 
 // Repaints only the values that move, without clearing the screen. This is
 // what keeps a 1 Hz update from strobing the whole panel.
 void uiRefreshValues();
+
+// Redraw the current view without wiping the whole panel: only the data
+// field is cleared, so the header and nav do not flash.
+void uiRepaint();
+
+// Advance and redraw the schematic tile alone.
+void uiRefreshWireframe();
+
+// Whether a command row is live, asked by both the renderer and the router.
+bool uiMenuRowEnabled(int row);
 
 void uiBoot(const char* phase, int percent);
 
