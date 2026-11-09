@@ -130,6 +130,18 @@ uint16_t glow(uint16_t colour) {
   return colour;
 }
 
+uint32_t hashText(const char* text, uint32_t seed) {
+  uint32_t h = seed ^ 2166136261u;
+  if (text != nullptr) {
+    for (; *text != 0; ++text) h = (h ^ static_cast<uint8_t>(*text)) * 16777619u;
+  }
+  return h;
+}
+
+// Text drawn opaque, padded to its full width, replaces what was there
+// without a clear first. Used where a line is rewritten in place.
+static bool opaqueText = false;
+
 // The gap between glyphs stays constant as the type grows: scaling it too
 // would push a seven-character reading past the edge of its tile.
 int trackAdvance(int size) { return CHAR_W * size + (TRACK_ADV - CHAR_W); }
@@ -174,10 +186,20 @@ void printClipped(int x, int y, const char* text, int maxChars, uint16_t colour,
                   uint8_t size = TEXT) {
   if (text == nullptr) return;
   gfx->setTextSize(size);
-  gfx->setTextColor(colour);
   gfx->setCursor(x, y);
   int limit = maxChars / size;
   int length = static_cast<int>(strlen(text));
+  if (opaqueText) {
+    gfx->setTextColor(colour, COL_BLACK);
+    int i = 0;
+    for (; i < limit && i < length; ++i) {
+      gfx->write(i == limit - 1 && length > limit ? '~' : text[i]);
+    }
+    for (; i < limit; ++i) gfx->write(' ');
+    gfx->setTextColor(colour);
+    return;
+  }
+  gfx->setTextColor(colour);
   if (length <= limit) {
     gfx->print(text);
     return;
@@ -383,14 +405,30 @@ const char* viewCode() {
 // drawn in the hue on black, and a rule along the bottom. The solid bar this
 // replaced was 320 x 20 of saturated colour above every screen -- the loudest
 // element on the panel, saying only which screen you were already looking at.
+static uint32_t linkKey = 0;
+
+void drawLinkState() {
+  const char* state = reviewingHistory ? "SAVED" : linkLabel();
+  uint16_t colour = reviewingHistory ? shade(viewInk(), 3, 5) : linkColour();
+  gfx->fillRect(SCREEN_W - LINK_SLOT_W, 2, LINK_SLOT_W, HEADER_H - 4, COL_BLACK);
+  tracked(SCREEN_W - 3 - trackedWidth(state), 5, state, colour);
+  linkKey = hashText(state, colour);
+}
+
+// The link state changes without any record arriving, so a refresh checks it,
+// but it only draws when the word or its colour is different.
+void refreshLinkState() {
+  const char* state = reviewingHistory ? "SAVED" : linkLabel();
+  uint16_t colour = reviewingHistory ? shade(viewInk(), 3, 5) : linkColour();
+  if (hashText(state, colour) != linkKey) drawLinkState();
+}
+
 void drawHeader(const char* title) {
   gfx->fillRect(0, 0, SCREEN_W, HEADER_H, COL_BLACK);
 
   int cell = codeCell(0, 2, HEADER_H - 4, viewCode(), viewHue());
 
-  const char* state = reviewingHistory ? "SAVED" : linkLabel();
-  uint16_t stateColour = reviewingHistory ? shade(viewInk(), 3, 5) : linkColour();
-  tracked(SCREEN_W - 3 - trackedWidth(state), 5, state, stateColour);
+  drawLinkState();
 
   int titleX = cell + 7;
   int room = (SCREEN_W - LINK_SLOT_W - 4) - titleX;
@@ -473,6 +511,35 @@ constexpr int TILE_H = 68;
 // the black-wipe-then-redraw flash that made the panel flicker at 4 Hz.
 static LGFX_Sprite tileCanvas(&lcd);
 static bool tileCanvasReady = false;
+
+// A second off-screen buffer for the regions that change on every refresh.
+// Clearing a region to black and drawing over it puts the black on the glass
+// for a few milliseconds, which at 4 Hz reads as flicker; composing the
+// region here and sending it in one write never shows the intermediate. The
+// buffer is wrapped, not allocated, per use, so one block serves every
+// region up to 20000 pixels (a 320 x 62 strip, or the 200 x 100 schematic).
+constexpr int STRIP_PIXELS = 20000;
+static uint16_t* stripBuf = nullptr;
+static LGFX_Sprite strip(&lcd);
+
+// Runs `draw(ox, oy)` with the region's own origin. Where the buffer exists
+// that origin is (0, 0) and the result is pushed in one write; where it does
+// not, the region is cleared and drawn in place, which flickers but is right.
+template <typename Draw>
+void composeRegion(int x, int y, int w, int h, uint16_t ground, Draw draw) {
+  if (stripBuf != nullptr && w * h <= STRIP_PIXELS) {
+    strip.setBuffer(stripBuf, w, h, 16);
+    strip.fillScreen(ground);
+    gfx = &strip;
+    draw(0, 0);
+    gfx = &lcd;
+    strip.pushSprite(&lcd, x, y);
+    return;
+  }
+  gfx->fillRect(x, y, w, h, ground);
+  draw(x, y);
+}
+
 
 constexpr int TILE_X[2] = {2, 161};
 constexpr int TILE_Y[2] = {CONTENT_Y, CONTENT_Y + TILE_H + 4};
@@ -711,24 +778,15 @@ constexpr int FACT_Y = SCHEMA_Y + SCHEMA_H + 4;
 constexpr int FACT_STEP = 18;
 
 static float schematicAngle = 0.0f;
-static float schematicShown = NAN;
-static const Wireframe* schematicModel = nullptr;
-
+// Composed off-screen and sent in one write. The previous version erased the
+// last frame edge by edge and drew the new one on the glass, which showed
+// both states between the two.
 void drawSchematicModel() {
   const Wireframe& model = hostWireframe();
-  if (&model != schematicModel) {
-    // A different machine answered: last frame's edges belong to a model we
-    // no longer have, so there is nothing of ours to erase.
-    gfx->fillRect(SCHEMA_X, SCHEMA_Y, SCHEMA_W, SCHEMA_H, kPanelField[SCHEMATIC_PANEL]);
-    schematicModel = &model;
-    schematicShown = NAN;
-  } else if (!isnan(schematicShown)) {
-    drawWireframe(SCHEMA_X, SCHEMA_Y, SCHEMA_W, SCHEMA_H, model,
-                  kPanelField[SCHEMATIC_PANEL], schematicShown);
-  }
-  drawWireframe(SCHEMA_X, SCHEMA_Y, SCHEMA_W, SCHEMA_H, model, COL_WHITE,
-                schematicAngle);
-  schematicShown = schematicAngle;
+  const uint16_t field = kPanelField[SCHEMATIC_PANEL];
+  composeRegion(SCHEMA_X, SCHEMA_Y, SCHEMA_W, SCHEMA_H, field, [&](int ox, int oy) {
+    drawWireframe(ox, oy, SCHEMA_W, SCHEMA_H, model, COL_WHITE, schematicAngle);
+  });
 }
 
 // One fact to a line, full width. Stacked beside the model instead, a value
@@ -752,11 +810,6 @@ void renderSchematic() {
   drawSubtitle(host.valid ? line : "NO HOST REPORTING",
                host.valid ? viewInk() : COL_GRID);
 
-  gfx->fillRect(SCHEMA_X, SCHEMA_Y, SCHEMA_W, SCHEMA_H, kPanelField[SCHEMATIC_PANEL]);
-  // renderCurrentView only runs after the field has been cleared, so there
-  // is no previous frame to erase.
-  schematicModel = &model;
-  schematicShown = NAN;
   drawSchematicModel();
 
   drawFact(FACT_Y, "MAKE", host.vendor);
@@ -854,14 +907,19 @@ void dashboardSubtitle(char* out, size_t size) {
 
 // The page indicator, right of the subtitle row: a filled cell, because it
 // is the one control up here and reverse video is how this panel says so.
-void drawPager() {
+static uint32_t pagerKey = 0, subtitleKey = 0, summaryKey = 0;
+
+void drawPager(bool force = true) {
   char text[8];
   snprintf(text, sizeof(text), "%d/%d", (dashboardPage + 1) % 10, PAGE_COUNT % 10);
   int w = trackedWidth(text) + 6;
+  uint32_t key = hashText(text, viewHue());
+  if (!force && key == pagerKey) return;
+  pagerKey = key;
   slab(SCREEN_W - w, SUBTITLE_Y - 2, w, TEXT_H + 2, text, viewHue());
 }
 
-void drawDashboardSummary() {
+void drawDashboardSummary(bool force = true) {
   const Context& context = displayed();
   const Diagnostics& diagnostics = context.diagnostics;
   int devices = totalDevices(context);
@@ -881,6 +939,9 @@ void drawDashboardSummary() {
                     : diagnostics.warned > 0 ? COL_AMBER
                     : diagnostics.valid      ? COL_PALE
                                              : COL_GRID;
+  uint32_t key = hashText(text, colour);
+  if (!force && key == summaryKey) return;
+  summaryKey = key;
   drawVerdictBar(SUMMARY_Y, text, colour);
 }
 
@@ -888,29 +949,35 @@ void renderDashboard() {
   char subtitle[96];
   dashboardSubtitle(subtitle, sizeof(subtitle));
   drawHeader("SYSTEM");
-  drawSubtitle(subtitle, displayed().healthCount > 0 ? COL_AMBER
-               : uiProbeOffered()                    ? COL_GREEN
-                                                     : COL_PALE);
+  uint16_t subtitleColour = displayed().healthCount > 0 ? COL_AMBER
+                            : uiProbeOffered()          ? COL_GREEN
+                                                        : COL_PALE;
+  subtitleKey = hashText(subtitle, subtitleColour);
+  drawSubtitle(subtitle, subtitleColour);
   drawPager();
   for (int i = 0; i < TILES_PER_PAGE; ++i) drawTile(i);
   drawDashboardSummary();
   drawNav();
 }
 
+// Everything but the tiles is drawn only when it differs from what is on the
+// glass: a band that is cleared and redrawn with identical text still shows
+// the clear.
 void refreshDashboard() {
   for (int i = 0; i < TILES_PER_PAGE; ++i) drawTile(i);
   char subtitle[96];
   dashboardSubtitle(subtitle, sizeof(subtitle));
-  drawSubtitle(subtitle, displayed().healthCount > 0 ? COL_AMBER
-               : uiProbeOffered()                    ? COL_GREEN
-                                                     : COL_PALE);
-  drawPager();
-  drawDashboardSummary();
-  // The link state changes without any record arriving, so repaint it too.
-  const char* state = reviewingHistory ? "SAVED" : linkLabel();
-  uint16_t colour = reviewingHistory ? shade(viewInk(), 3, 5) : linkColour();
-  gfx->fillRect(SCREEN_W - LINK_SLOT_W, 2, LINK_SLOT_W, HEADER_H - 4, COL_BLACK);
-  tracked(SCREEN_W - 3 - trackedWidth(state), 5, state, colour);
+  uint16_t colour = displayed().healthCount > 0 ? COL_AMBER
+                    : uiProbeOffered()          ? COL_GREEN
+                                                : COL_PALE;
+  uint32_t key = hashText(subtitle, colour);
+  if (key != subtitleKey) {
+    subtitleKey = key;
+    drawSubtitle(subtitle, colour);
+  }
+  drawPager(false);
+  drawDashboardSummary(false);
+  refreshLinkState();
 }
 
 // ------------------------------------------------------------------- detail
@@ -928,11 +995,8 @@ const char* metricCode(Metric metric) {
   }
 }
 
-void renderDetail() {
+void drawDetailLive() {
   const Context& context = displayed();
-  drawHeader(metricLabel(selectedMetric));
-  drawSubtitle(context.host.valid ? context.host.name : "NO HOST", COL_PALE);
-
   const Series& series = context.series[static_cast<int>(selectedMetric)];
   float value = metricValue(context.metrics, selectedMetric);
   const bool ceiling = metricHasCeiling(selectedMetric);
@@ -942,28 +1006,14 @@ void renderDetail() {
                  : !ceiling   ? COL_PURPLE
                  : meterColour(safeRatio(value, metricMaximum(selectedMetric)));
 
-  // The reading, large, with its mnemonic above it in its own cell.
-  slabCoded(4, CONTENT_Y, 140, TILE_BAND_H, metricCode(selectedMetric),
-            metricUnit(selectedMetric), hue);
   char text[16];
   metricText(text, sizeof(text), context.metrics, selectedMetric);
   int size = fittingSize(text, 136, 4);
-  tracked(6, CONTENT_Y + TILE_BAND_H + 4, text,
-          isnan(value) ? COL_GRID : COL_WHITE, size, 8);
-
-  segments(152, CONTENT_Y + 2, 164, 38, ratio, glow(hue), 16);
-  brackets(150, CONTENT_Y, 168, 42, shade(glow(hue), 3, 5), 7);
-
-  drawTrace(4, CONTENT_Y + 56, 312, 52, series, maximum, glow(hue),
-            shade(glow(hue), 2, 5), COL_BLACK, true);
 
   float low, average, high;
   char line[72];
   if (series.stats(low, average, high) && !ceiling) {
-    // Raw bytes per second here printed LOW 104857.6, which is a number no
-    // one reads. Throughput gets the same units as the reading above it.
-    char lo[12], av[12], hi[12];
-    formatBytes(lo, sizeof(lo), low);
+    char av[12], hi[12];
     formatBytes(av, sizeof(av), average);
     formatBytes(hi, sizeof(hi), high);
     // 22 characters is the whole bar at body size: the average and the peak
@@ -974,53 +1024,82 @@ void renderDetail() {
   } else {
     snprintf(line, sizeof(line), "NO SAMPLES YET");
   }
-  drawVerdictBar(CONTENT_Y + 114, line, hue);
 
   const Metrics& metrics = context.metrics;
   char a[12];
   char b[12];
-  line[0] = '\0';
+  char extra[72];
+  extra[0] = '\0';
   switch (selectedMetric) {
     case Metric::NETWORK:
       formatBytes(a, sizeof(a), metrics.rx);
       formatBytes(b, sizeof(b), metrics.tx);
-      snprintf(line, sizeof(line), "RX %s TX %s", a, b);
+      snprintf(extra, sizeof(extra), "RX %s TX %s", a, b);
       break;
     case Metric::DISK_IO:
       formatBytes(a, sizeof(a), metrics.diskRead);
       formatBytes(b, sizeof(b), metrics.diskWrite);
-      snprintf(line, sizeof(line), "RD %s WR %s", a, b);
+      snprintf(extra, sizeof(extra), "RD %s WR %s", a, b);
       break;
     case Metric::MEMORY:
       formatBytes(a, sizeof(a), metrics.memUsed);
       formatBytes(b, sizeof(b), metrics.memTotal);
-      snprintf(line, sizeof(line), "%s/%s SWAP %.0f%%", a, b,
+      snprintf(extra, sizeof(extra), "%s/%s SWAP %.0f%%", a, b,
                isnan(metrics.swap) ? 0.0f : metrics.swap);
       break;
     case Metric::DISK:
       formatBytes(a, sizeof(a), metrics.diskUsed);
       formatBytes(b, sizeof(b), metrics.diskTotal);
-      snprintf(line, sizeof(line), "%s/%s USED", a, b);
+      snprintf(extra, sizeof(extra), "%s/%s USED", a, b);
       break;
     case Metric::CPU:
       if (!isnan(metrics.load) || !isnan(metrics.freq)) {
-        snprintf(line, sizeof(line), "LOAD %.2f %.0fMHZ",
+        snprintf(extra, sizeof(extra), "LOAD %.2f %.0fMHZ",
                  isnan(metrics.load) ? 0.0f : metrics.load,
                  isnan(metrics.freq) ? 0.0f : metrics.freq);
       }
       break;
     case Metric::BATTERY:
-      snprintf(line, sizeof(line), "%s",
+      snprintf(extra, sizeof(extra), "%s",
                metrics.batteryPlugged ? "ON AC / CHARGING" : "ON BATTERY");
       break;
     default:
       break;
   }
-  if (line[0] != '\0') printClipped(5, CONTENT_Y + 138, line, 52, COL_PALE);
+
+  // Three regions, each composed off-screen and sent in one write. Redrawing
+  // the whole screen in place four times a second was the flicker.
+  composeRegion(0, CONTENT_Y, SCREEN_W, 56, COL_BLACK, [&](int ox, int oy) {
+    slabCoded(ox + 4, oy, 140, TILE_BAND_H, metricCode(selectedMetric),
+              metricUnit(selectedMetric), hue);
+    tracked(ox + 6, oy + TILE_BAND_H + 4, text, isnan(value) ? COL_GRID : COL_WHITE,
+            size, 8);
+    segments(ox + 152, oy + 2, 164, 38, ratio, glow(hue), 16);
+    brackets(ox + 150, oy, 168, 42, shade(glow(hue), 3, 5), 7);
+  });
+  composeRegion(4, CONTENT_Y + 56, 312, 52, COL_BLACK, [&](int ox, int oy) {
+    drawTrace(ox, oy, 312, 52, series, maximum, glow(hue), shade(glow(hue), 2, 5),
+              COL_BLACK, true);
+  });
+  composeRegion(0, CONTENT_Y + 114, SCREEN_W, 40, COL_BLACK, [&](int ox, int oy) {
+    drawVerdictBar(oy, line, hue);
+    if (extra[0] != '\0') printClipped(ox + 5, oy + 24, extra, 52, COL_PALE);
+  });
+}
+
+void renderDetail() {
+  const Context& context = displayed();
+  drawHeader(metricLabel(selectedMetric));
+  drawSubtitle(context.host.valid ? context.host.name : "NO HOST", COL_PALE);
+  drawDetailLive();
   drawNav();
 }
 
-void refreshDetail() { renderDetail(); }
+// Only the values move: the header, subtitle and nav stay where they are.
+void refreshDetail() {
+  drawDetailLive();
+  refreshLinkState();
+}
 
 // ------------------------------------------------------------------ devices
 
@@ -1475,8 +1554,15 @@ uint16_t tierColour() {
   }
 }
 
-void renderProbe() {
-  drawHeader("PORT PROBE");
+static uint32_t probeShape = 0, probeVerdictKey = 0, probeSubtitleKey = 0;
+static int probeEndY = 0;
+
+// `full` is the first paint after the screen was cleared; otherwise this
+// rewrites each line over itself in opaque text and touches nothing that has
+// not changed, so a live capture never shows a blank frame.
+void drawProbe(bool full) {
+  opaqueText = true;
+  if (full) drawHeader("PORT PROBE");
 
   char line[80];
   if (probeReport.openedBaud != 115200) {
@@ -1485,11 +1571,30 @@ void renderProbe() {
   } else {
     snprintf(line, sizeof(line), "115200 BAUD");
   }
-  drawSubtitle(line, COL_PALE);
+  uint32_t subKey = hashText(line, 1);
+  if (full || subKey != probeSubtitleKey) {
+    probeSubtitleKey = subKey;
+    drawSubtitle(line, COL_PALE);
+  }
+
+  // The layout is the same from one refresh to the next unless one of these
+  // changes; when it does, wipe the field once so nothing is left behind.
+  uint32_t shape = (probeReport.guessCount << 0) | (probeReport.hostResetSeen ? 0x10 : 0) |
+                   (probeReport.burstPeriodMs > 0 ? 0x20 : 0) |
+                   (probeReport.totalBytes > 0 ? 0x40 : 0);
+  if (!full && shape != probeShape) {
+    gfx->fillRect(0, CONTENT_Y, SCREEN_W, CONTENT_BOTTOM - CONTENT_Y, COL_BLACK);
+    probeVerdictKey = 0;
+  }
+  probeShape = shape;
 
   // 1. The verdict, as a solid bar, with the honest caveat under it.
   int y = CONTENT_Y;
-  drawVerdictBar(y, probeTierLabel(), tierColour());
+  uint32_t verdictKey = hashText(probeTierLabel(), tierColour());
+  if (full || verdictKey != probeVerdictKey) {
+    probeVerdictKey = verdictKey;
+    drawVerdictBar(y, probeTierLabel(), tierColour());
+  }
   y += TEXT_H + 6;
   printSmall(5, y, probeTierDetail(), 52, COL_MUTED);
   y += 11;
@@ -1548,13 +1653,22 @@ void renderProbe() {
   y += 3;
   if (count == 0) {
     printSmall(7, y, "no bytes captured", 52, COL_GRID);
+    y += 9;
   }
   for (int r = 0; r < count && y < CONTENT_BOTTOM - 8; ++r) {
     printSmall(7, y, rows[r], 52, hexMode ? COL_GREEN : COL_PALE);
     y += 9;
   }
-  drawNav();
+  // A capture that shrank leaves its last lines behind.
+  if (!full && y < probeEndY) {
+    gfx->fillRect(0, y, SCREEN_W, probeEndY - y, COL_BLACK);
+  }
+  probeEndY = y;
+  opaqueText = false;
+  if (full) drawNav();
 }
+
+void renderProbe() { drawProbe(true); }
 
 // A one-line overlay for the blocking actions, so a second of autobaud
 // sampling does not look like a hung panel.
@@ -1564,7 +1678,9 @@ void renderProbe() {
 // own transaction and sets its own address window, so it must never run
 // inside one we opened: nested, the blit lands in whatever window was set
 // last, which is how the schematic ended up drawn over the tile beside it.
-bool viewBlitsSprites() { return view == View::DASHBOARD; }
+bool viewBlitsSprites() {
+  return view == View::DASHBOARD || view == View::DETAIL || view == View::SCHEMATIC;
+}
 
 
 // ---------------------------------------------------------------------------
@@ -1575,6 +1691,7 @@ bool viewBlitsSprites() { return view == View::DASHBOARD; }
 void uiBeginGraphics() {
   tileCanvas.setColorDepth(16);
   tileCanvasReady = tileCanvas.createSprite(TILE_W, TILE_H) != nullptr;
+  stripBuf = static_cast<uint16_t*>(malloc(STRIP_PIXELS * sizeof(uint16_t)));
 }
 
 bool uiWireframeTile(int panel) { return panel == SCHEMATIC_PANEL; }
@@ -1716,7 +1833,17 @@ void uiRender() {
   if (batch) gfx->endWrite();
 }
 
+void uiRefreshProbe() {
+  gfx->startWrite();
+  drawProbe(false);
+  gfx->endWrite();
+}
+
 void uiRepaint() {
+  if (view == View::PROBE) {
+    uiRefreshProbe();
+    return;
+  }
   const bool batch = !viewBlitsSprites();
   if (batch) gfx->startWrite();
   gfx->fillRect(0, CONTENT_Y, SCREEN_W, CONTENT_BOTTOM - CONTENT_Y, COL_BLACK);
@@ -1741,9 +1868,7 @@ void uiRefreshValues() {
   if (view == View::DASHBOARD) {
     refreshDashboard();  // each tile blits itself; no outer transaction
   } else if (view == View::DETAIL) {
-    gfx->startWrite();
-    refreshDetail();
-    gfx->endWrite();
+    refreshDetail();  // composes its regions; no outer transaction
   }
 }
 

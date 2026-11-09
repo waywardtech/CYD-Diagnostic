@@ -325,17 +325,22 @@ chassis beneath it, one fact to a line at full width. Stacked beside the model
 instead, a value got nine characters before the tilde, which is no use on the
 one screen whose job is to say what the machine is.
 
-That field cannot be a sprite — 200 x 100 x 2 is 40 KB and this board has no
-PSRAM — so each frame erases the previous one edge by edge, in the card's own
-colour, before drawing the new one. It is exact, because it is the same
-projection at the same angle with the same rounding, and it costs two line
-draws per edge rather than a wipe.
+That field is composed off-screen in the shared 40 KB strip buffer (see
+*Nothing may flicker*) and sent in one write. An earlier version had no room
+for a sprite of its own and erased the previous frame edge by edge on the
+glass; that was exact, but it put both frames on screen for a moment, which
+read as flicker.
 
 ## Nothing may flicker
 
-The panel used to wipe itself black and redraw on every arriving record. Three
-things fixed it, and none of them is a full-screen buffer — 320 x 240 x 2 is
-150 KB and the ESP32 on this board has no PSRAM.
+The panel used to wipe itself black and redraw on every arriving record, and
+later, with the wipes gone, still cleared each moving region to black before
+drawing over it. Whatever is cleared is seen for a few milliseconds, and at
+4 Hz that is flicker. The rule that fixed it is that **nothing visible is
+cleared and then drawn**: it is composed elsewhere and replaced in one write,
+or rewritten over itself, or left alone because it has not changed. None of it
+is a full-screen buffer — 320 x 240 x 2 is 150 KB and the ESP32 on this board
+has no PSRAM.
 
 1. **Tiles compose off-screen.** One 157 x 68 sprite, 21 KB, reused for all
    four on the page. A tile appears in a single write instead of a wipe
@@ -349,15 +354,32 @@ things fixed it, and none of them is a full-screen buffer — 320 x 240 x 2 is
    and `loop()` repaints at most every `LIST_REDRAW_MIN_MS` (400 ms). Ten
    inventory records arriving together now cost one repaint.
 
+4. **Moving regions compose in a shared strip.** One 20000-pixel (40 KB)
+   buffer, wrapped by `composeRegion()` at whatever size a region needs: a
+   320 x 56 strip, a 312 x 52 trace, the 200 x 100 schematic. The region is
+   drawn at its own origin and pushed in one write. The detail screen is three
+   such regions (reading and meter, trace, verdict and extra line); the
+   schematic screen is one. If the buffer cannot be allocated the region is
+   cleared and drawn in place: wrong only in that it flickers.
+5. **Bands that rarely change are drawn only when they do.** The dashboard's
+   subtitle, page counter, summary bar and the header's link state each keep a
+   hash of what they last drew and skip the clear-and-redraw when it matches.
+   A band redrawn with identical text still shows the clear.
+6. **The probe rewrites lines in place.** Its text is drawn opaque and padded
+   to full width, so a new line replaces the old without a clear. The data
+   field is wiped only when the layout changes shape (a guess appears, the
+   host resets), and a capture that shrinks clears just the lines it left.
+
 Every primitive draws through a `gfx` pointer rather than at `lcd` directly,
-which is what lets the same code render into the sprite.
+which is what lets the same code render into a sprite or a strip.
 
 **A sprite blit must not run inside an outer write transaction.**
 `pushSprite()` opens its own transaction and sets its own address window on
 the controller. Nested inside a `startWrite()` we opened, the blit inherits
 whatever window was set last, and the pixels land somewhere else -- the
 schematic was drawn over its neighbour. So `viewBlitsSprites()` decides:
-views that draw tiles get no outer transaction, views that draw none keep the
+views that blit (the dashboard, the detail screen and the schematic) get no
+outer transaction, views that draw none keep the
 batching, where it still pays. `drawWireframe()` additionally sets a clip
 rect, so even on the no-sprite fallback a model cannot leave its slot.
 
