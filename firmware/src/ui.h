@@ -70,6 +70,10 @@ void uiResetScroll();
 bool uiProbeOffered();
 void uiProbeBusy(const char* message);
 
+// Network survey. uiRefreshNetworkView() redraws only what changed while a
+// survey is running; the rest of the screen is left alone.
+void uiRefreshNetworkView();
+
 // Diagnostics list filter: show only warn/fail rows.
 void uiToggleProblemFilter();
 bool uiProblemFilter();

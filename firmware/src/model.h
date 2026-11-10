@@ -23,6 +23,8 @@ enum class View : uint8_t {
   SETTINGS,
   PROBE,
   SCHEMATIC,
+  NETWORK,
+  NET_DEVICE,
 };
 
 enum class Metric : uint8_t {

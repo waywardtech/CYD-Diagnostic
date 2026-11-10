@@ -74,13 +74,14 @@ const W = 320, H = 240;
 // One step up, everywhere: the 6 x 8 font at 1:1 is about 1.6 mm tall on a
 // 2.8-inch panel. Every label, row and reading draws at TEXT or larger.
 const TEXT = 2;
-const HEADER_H = 26, SUBTITLE_Y = 30, CONTENT_Y = 50, CONTENT_BOTTOM = 212;
+const HEADER_H = 14, SUBTITLE_Y = 18, CONTENT_Y = 38, CONTENT_BOTTOM = 212;
 const NAV_Y = 216, NAV_H = 22;
 const ROW_H = 22, DEVICE_ROW_H = 36, CHECK_ROW_H = 36;
+const MENU_ROW_H = 21;
 const NAV_COUNT = 4, NAV_W = 78, NAV_STRIDE = 80, NAV_LEFT = 1;
 // A fixed slot for the link state, so the title can never grow into the space
 // a longer label needs and the 1 Hz repaint can clear a constant region.
-const LINK_SLOT_W = 72;
+const LINK_SLOT_W = 56;
 const CHAR_W = 6, CHAR_H = 8, TRACK_ADV = 8;
 const TEXT_H = CHAR_H * TEXT;      // one line of body type
 const TILE_BAND_H = 20;            // the code band across a tile
@@ -100,7 +101,7 @@ const C = {
 };
 const LEVEL_CAUTION = 0.78, LEVEL_CRITICAL = 0.90;
 
-const TILE_W = 157, TILE_H = 68;
+const TILE_W = 157, TILE_H = 74;
 const TILE_X = [2, 161], TILE_Y = [CONTENT_Y, CONTENT_Y + TILE_H + 4];
 const SUMMARY_Y = CONTENT_BOTTOM - TEXT_H - 4;
 const HISTORY_POINTS = 120;
@@ -536,13 +537,15 @@ const VIEW_CODE = {
   DASHBOARD: 'SYS', DETAIL: null, DEVICE_GROUPS: 'DEV', DEVICE_LIST: 'DEV',
   DIAGNOSTICS: 'DGN', SELF: 'CYD', HISTORY: 'LOG', MENU: 'CMD',
   EVENTS: 'EVT', SETTINGS: 'COM', PROBE: 'PRB', SCHEMATIC: 'SCH',
+  NETWORK: 'NET', NET_DEVICE: 'NET',
 };
 // A screen owns one card colour. Blue is a measured load, purple is flow,
 // structure and the things you act on, and green belongs to the port probe
 // alone -- listening rather than reporting, as on the pod's radar film.
 function viewHue() {
   switch (state.view) {
-    case 'DIAGNOSTICS': case 'MENU': case 'SETTINGS': case 'SCHEMATIC': return C.purple;
+    case 'DIAGNOSTICS': case 'MENU': case 'SETTINGS': case 'SCHEMATIC':
+    case 'NETWORK': case 'NET_DEVICE': return C.purple;
     case 'PROBE': return C.green;
     default: return C.blue;
   }
@@ -560,15 +563,21 @@ function header(title) {
   // The detail screen's code is the metric's own mnemonic: on an instrument
   // the code in the corner should say which instrument this is.
   const code = (state.view === 'DETAIL' ? METRIC_CODE[state.metric] : VIEW_CODE[state.view]) || '---';
-  const cell = codeCell(0, 2, HEADER_H - 4, code, viewHue());
+  // Compact throughout: the code cell says which instrument this is, the
+  // title and the link state are captions, and the readings below get the
+  // 24 px this band used to take.
+  const cellH = HEADER_H - 3;
+  const cell = trackedWidth(code, 1) + 6;
+  rect(0, 1, cell, cellH, viewHue());
+  tracked(code, 3, 1 + Math.floor((cellH - CHAR_H) / 2), inkOn(viewHue()), 1, 8);
 
   const label = state.reviewing ? 'SAVED' : state.link.state;
   const colour = state.reviewing ? shade(viewInk(), 3, 5) : linkColour();
-  tracked(label, W - 3 - trackedWidth(label), 5, colour);
+  tracked(label, W - 3 - trackedWidth(label, 1), 3, colour, 1);
 
-  const titleX = cell + 7;
+  const titleX = cell + 6;
   const room = (W - LINK_SLOT_W - 4) - titleX;
-  tracked(title, titleX, 5, C.white, TEXT, Math.floor(room / trackAdvance(TEXT)));
+  tracked(title, titleX, 1 + Math.floor((cellH - CHAR_H) / 2), viewInk(), 1, Math.floor(room / trackAdvance(1)));
   hline(0, HEADER_H - 2, W, viewInk());
 }
 
@@ -597,6 +606,9 @@ function navLabels() {
     case 'HISTORY': return [['BACK', viewInk()], ['UP', C.pale], ['DOWN', C.pale],
       state.reviewing ? ['LIVE', viewInk()] : null];
     case 'MENU': case 'EVENTS': return [['BACK', viewInk()], null, null, null];
+    case 'NETWORK': return [['BACK', viewInk()], ['UP', C.pale], ['DOWN', C.pale],
+      state.lan.scanning ? ['STOP', C.amber] : ['SCAN', viewInk()]];
+    case 'NET_DEVICE': return [['BACK', viewInk()], ['PREV', C.pale], ['NEXT', C.pale], null];
     case 'SETTINGS': return [['BACK', viewInk()], ['WI-FI', viewInk()], ['INFO', viewInk()], null];
     case 'PROBE': return [['BACK', C.green], ['BAUD', C.green], ['POKE', C.amber], ['SAVE', C.green]];
     case 'SCHEMATIC': return [['BACK', viewInk()], null, null, null];
@@ -903,7 +915,7 @@ function drawDetail() {
     fittingSize(reading, 136, 4), 8);
   segments(152, CONTENT_Y + 2, 164, 38, ratio, glow(hue), 16);
   brackets(150, CONTENT_Y, 168, 42, shade(glow(hue), 3, 5), 7);
-  trace(4, CONTENT_Y + 56, 312, 52, metric, glow(hue), shade(glow(hue), 2, 5),
+  trace(4, CONTENT_Y + 56, 312, 64, metric, glow(hue), shade(glow(hue), 2, 5),
     C.black, true);
 
   const series = state.series[metric].filter(
@@ -918,7 +930,7 @@ function drawDetail() {
       ? `MIN ${low.toFixed(0)} AVG ${average.toFixed(0)} MAX ${high.toFixed(0)}`
       : `AVG ${humanBytes(average)}  MAX ${humanBytes(high)}`;
   }
-  verdictBar(CONTENT_Y + 114, line, hue);
+  verdictBar(CONTENT_Y + 126, line, hue);
 
   const m = state.metrics;
   let extra = '';
@@ -928,7 +940,7 @@ function drawDetail() {
   else if (metric === 'DISK') extra = `${humanBytes(m.disk_used_b)}/${humanBytes(m.disk_total_b)} USED`;
   else if (metric === 'CPU') extra = `LOAD ${(m.load_1m ?? 0).toFixed(2)} ${(m.cpu_freq_mhz ?? 0).toFixed(0)}MHZ`;
   else if (metric === 'BATTERY') extra = m.battery_plugged ? 'ON AC / CHARGING' : 'ON BATTERY';
-  if (extra) clipped(extra, 5, CONTENT_Y + 138, 52 * CHAR_W, C.pale);
+  if (extra) clipped(extra, 5, CONTENT_Y + 150, 52 * CHAR_W, C.pale);
   drawNav();
 }
 
@@ -1100,41 +1112,164 @@ function drawSelf() {
   drawNav();
 }
 
-const MENU_ROWS = [
-  'RESCAN DEVICES', 'RUN DIAGNOSTIC', 'PROBE THIS PORT', 'SESSION HISTORY',
-  'WI-FI / RESEARCH', 'DEVICE CHANGES', 'RETURN TO LIVE',
+// ---------------------------------------------------------------------------
+// Network survey. The firmware runs a real one (ARP, mDNS, SSDP, NetBIOS and
+// port probes); here a household of devices is revealed one at a time with the
+// same status words, so the screens can be checked without a network.
+// ---------------------------------------------------------------------------
+const KIND_CODE = { router: 'RTR', computer: 'PC', mac: 'MAC', phone: 'PHN', pi: 'RPI',
+  tv: 'TV', speaker: 'SPK', console: 'CON', printer: 'PRN', media: 'MED', iot: 'IOT',
+  unix: 'NIX', unknown: '???' };
+const KIND_NAME = { router: 'ROUTER', computer: 'COMPUTER', mac: 'MAC', phone: 'PHONE / TABLET',
+  pi: 'RASPBERRY PI', tv: 'TELEVISION', speaker: 'SMART SPEAKER', console: 'GAMES CONSOLE',
+  printer: 'PRINTER', media: 'MEDIA PLAYER', iot: 'SMART DEVICE', unix: 'UNIX HOST',
+  unknown: 'UNIDENTIFIED' };
+const LAN_DEMO = [
+  { kind: 'router', ip: '192.168.5.1', name: 'router', vendor: 'TP-Link', mac: '50:C7:BF:12:34:56',
+    sources: 'ARP SSDP TCP', ports: '80 443', web: 'Linux UPnP/1.0' },
+  { kind: 'computer', ip: '192.168.5.20', name: 'DESKTOP-WIN10', vendor: '', mac: '3C:7C:3F:AA:BB:CC',
+    sources: 'ARP NETBIOS TCP', services: 'netbios', ports: '445 3389' },
+  { kind: 'pi', ip: '192.168.5.30', name: 'pi-hole', vendor: 'Raspberry', mac: 'DC:A6:32:01:02:03',
+    sources: 'ARP MDNS TCP', services: 'ssh linux', ports: '22 80', banner: 'OpenSSH_8.4p1 Raspbian' },
+  { kind: 'mac', ip: '192.168.5.41', name: 'MacBook-Air', vendor: 'Apple', model: 'MacBookAir10,1',
+    mac: 'A4:5E:60:11:22:33', sources: 'ARP MDNS TCP', services: 'airplay apple info smb', ports: '548 5900 7000' },
+  { kind: 'tv', ip: '192.168.5.52', name: 'Samsung TV', vendor: 'Samsung', mac: '8C:79:F5:44:55:66',
+    sources: 'ARP SSDP TCP', ports: '8008 8009', web: 'Tizen/6.5 UPnP/1.0' },
+  { kind: 'speaker', ip: '192.168.5.60', name: 'Echo-Dot-3', vendor: 'Amazon', mac: '44:65:0D:77:88:99',
+    sources: 'ARP MDNS', services: 'alexa', ports: '' },
+  { kind: 'console', ip: '192.168.5.71', name: 'PS5', vendor: 'Sony PS', mac: '70:66:55:AB:CD:EF',
+    sources: 'ARP TCP', ports: '9295' },
+  { kind: 'unix', ip: '192.168.5.80', name: '', vendor: '', mac: '08:00:20:12:34:56',
+    sources: 'ARP TCP', ports: '23 111' },
+  { kind: 'phone', ip: '192.168.5.91', name: 'iPhone', vendor: '', random: true, model: 'iPhone14,2',
+    mac: '4A:11:22:33:44:55', sources: 'ARP MDNS TCP', services: 'apple', ports: '62078' },
+  { kind: 'media', ip: '192.168.5.95', name: 'Living Room', vendor: 'Google', model: 'Chromecast',
+    mac: 'F4:F5:D8:00:11:22', sources: 'ARP MDNS TCP', services: 'cast', ports: '8008 8009' },
 ];
-const MENU_CODES = ['DEV', 'DGN', 'PRB', 'LOG', 'COM', 'EVT', 'SYS'];
+const LAN_STEPS = ['ARP', 'MDNS AIRPLAY', 'MDNS CAST', 'MDNS ALEXA', 'SSDP', 'NETBIOS', 'PORTS'];
+state.lan = { scanning: false, shown: 0, percent: 0, step: 0, selected: -1, doneAt: 0, timer: null };
+
+function lanDevices() { return LAN_DEMO.slice(0, state.lan.shown); }
+
+function lanStart() {
+  const lan = state.lan;
+  lan.scanning = true; lan.shown = 0; lan.percent = 0; lan.step = 0; lan.selected = -1;
+  clearInterval(lan.timer);
+  lan.timer = setInterval(() => {
+    lan.percent = Math.min(100, lan.percent + 4);
+    lan.step = Math.min(LAN_STEPS.length - 1, Math.floor(lan.percent / 15));
+    if (lan.percent >= 15 && lan.shown < LAN_DEMO.length && lan.percent % 8 === 0) lan.shown++;
+    if (lan.percent >= 100) {
+      lan.shown = LAN_DEMO.length; lan.scanning = false; lan.doneAt = Date.now();
+      clearInterval(lan.timer);
+    }
+    if (state.view === 'NETWORK') draw();
+  }, 350);
+}
+function lanStop() { clearInterval(state.lan.timer); state.lan.scanning = false; }
+
+function drawNetwork() {
+  const lan = state.lan;
+  const devices = lanDevices();
+  header('NETWORK SURVEY');
+  if (lan.scanning) subtitle(`${lan.percent}%  ${LAN_STEPS[lan.step]}`, viewInk());
+  else if (devices.length) subtitle(`${devices.length} FOUND  0m AGO`);
+  else subtitle('TAP SCAN TO SURVEY');
+  if (!devices.length) {
+    brackets(4, CONTENT_Y, W - 8, 40, viewInk());
+    tracked(lan.scanning ? 'LOOKING...' : 'NO SURVEY YET', 14, CONTENT_Y + 16, viewInk(), TEXT, 36);
+    drawNav();
+    return;
+  }
+  const rows = rowsPerPage(DEVICE_ROW_H);
+  for (let row = 0; row < rows; row++) {
+    const index = state.scroll + row;
+    if (index >= devices.length) break;
+    const d = devices[index];
+    const y = CONTENT_Y + row * DEVICE_ROW_H;
+    const h = DEVICE_ROW_H - 4;
+    const card = d.kind === 'router' ? C.purple : d.kind === 'unknown' ? C.grid : C.blue;
+    rect(4, y, 44, h, card);
+    tracked(KIND_CODE[d.kind], 4 + Math.floor((44 - trackedWidth(KIND_CODE[d.kind])) / 2),
+      y + Math.floor((h - TEXT_H) / 2), inkOn(card), TEXT, 3);
+    clipped(d.name || d.ip, 54, y + 1, 42 * CHAR_W, C.white);
+    const maker = d.vendor || (d.random ? 'private MAC' : '');
+    small(`${d.ip} ${maker}${d.model ? " " + d.model : ""}`, 54, y + 20, 42 * CHAR_W, C.muted);
+    hline(4, y + DEVICE_ROW_H - 3, W - 8, shade(viewInk(), 1, 4));
+  }
+  pageCounter(state.scroll + 1, Math.min(state.scroll + rows, devices.length), devices.length);
+  drawNav();
+}
+
+function drawNetDevice() {
+  const devices = lanDevices();
+  const d = devices[state.lan.selected];
+  if (!d) { state.view = 'NETWORK'; drawNetwork(); return; }
+  header('DEVICE');
+  subtitle(d.name || d.ip);
+  pageCounter(state.lan.selected + 1, state.lan.selected + 1, devices.length);
+  const card = d.kind === 'router' ? C.purple : d.kind === 'unknown' ? C.grid : C.blue;
+  let y = CONTENT_Y;
+  const line = (label, value) => {
+    if (!value) return;
+    small(label, 7, y, 8 * CHAR_W, C.muted);
+    small(value, 7 + 9 * CHAR_W, y, 40 * CHAR_W, C.pale);
+    y += 10;
+  };
+  y = sectionSlab(y, KIND_NAME[d.kind], card, 1);
+  line('ADDRESS', d.ip);
+  line('MAC', d.mac);
+  line('MAKER', d.vendor || (d.random ? 'hidden: private MAC address' : ''));
+  line('MODEL', d.model);
+  y += 2;
+  y = sectionSlab(y, 'SEEN BY', card, 1);
+  line('SOURCES', d.sources);
+  line('SERVICES', d.services);
+  y += 2;
+  y = sectionSlab(y, 'OPEN PORTS', card, 1);
+  line('PORTS', d.ports || 'none answered');
+  line('GREETING', d.banner);
+  line('SERVER', d.web);
+  drawNav();
+}
+
+const MENU_ROWS = [
+  'RESCAN DEVICES', 'RUN DIAGNOSTIC', 'PROBE THIS PORT', 'SURVEY NETWORK',
+  'SESSION HISTORY', 'WI-FI / RESEARCH', 'DEVICE CHANGES', 'RETURN TO LIVE',
+];
+const MENU_CODES = ['DEV', 'DGN', 'PRB', 'NET', 'LOG', 'COM', 'EVT', 'SYS'];
 
 // Six solid blocks of colour: the most direct quotation of the film's consoles
 // on the whole panel, and also the most forgiving touch target it can offer.
 function drawMenu() {
   header('COMMAND');
-  subtitle('ASK HOST TO RESCAN');
+  // Eight rows leave no room under them, so the last change takes the
+  // subtitle line, which only ever said what the rows were for.
+  if (state.events.length) {
+    const latest = state.events[state.events.length - 1];
+    subtitle(`LAST CHANGE ${latest.attached ? '+' : '-'} ${latest.name}`,
+      latest.attached ? viewInk() : shade(viewInk(), 3, 5));
+  } else {
+    subtitle('ASK HOST TO RESCAN');
+  }
   MENU_ROWS.forEach((label, row) => {
-    const y = CONTENT_Y + row * ROW_H;
+    const y = CONTENT_Y + row * MENU_ROW_H;
     let enabled = true;
-    if (row === 6) enabled = state.reviewing;
+    if (row === 7) enabled = state.reviewing;
     if (row <= 1) enabled = state.link.state === 'LIVE' || state.link.state === 'STALE';
     if (enabled) {
       // The probe is most useful when nothing else works, so it keeps its own
       // colour and is never greyed out.
-      slabCoded(4, y, W - 8, ROW_H - 4, label, MENU_CODES[row], row === 2 ? C.green : viewHue());
+      slabCoded(4, y, W - 8, MENU_ROW_H - 4, label, MENU_CODES[row], row === 2 ? C.green : viewHue());
     } else {
       // Disabled rows are drawn, not hidden: the operator should see that the
       // command exists and know why it is unavailable.
-      rect(4, y, W - 8, ROW_H - 4, C.dim);
-      const top = y + Math.floor((ROW_H - 4 - TEXT_H) / 2);
+      rect(4, y, W - 8, MENU_ROW_H - 4, C.dim);
+      const top = y + Math.floor((MENU_ROW_H - 4 - TEXT_H) / 2);
       tracked(label, 7, top, C.grid, TEXT, 30);
       tracked(MENU_CODES[row], W - 11 - trackedWidth(MENU_CODES[row]), top, C.grid, TEXT, 4);
     }
   });
-  if (state.events.length) {
-    const latest = state.events[state.events.length - 1];
-    small(`LAST CHANGE  ${latest.attached ? '+' : '-'} ${latest.name}`,
-      5, CONTENT_Y + MENU_ROWS.length * ROW_H + 3, 52 * CHAR_W,
-      latest.attached ? viewInk() : shade(viewInk(), 3, 5));
-  }
   drawNav();
 }
 
@@ -1451,7 +1586,7 @@ function drawProbe() {
 // canvas is redrawn each frame, so this just draws it.
 const SCHEMA_W = 200, SCHEMA_X = (W - SCHEMA_W) / 2;
 const SCHEMA_Y = CONTENT_Y + 2, SCHEMA_H = 100;
-const FACT_Y = SCHEMA_Y + SCHEMA_H + 4, FACT_STEP = 18;
+const FACT_Y = SCHEMA_Y + SCHEMA_H + 4, FACT_STEP = 20;
 
 // One fact to a line, full width. Stacked beside the model instead, a value
 // got nine characters before the tilde, which is no use on the one screen
@@ -1486,7 +1621,7 @@ function draw() {
     DASHBOARD: drawDashboard, DETAIL: drawDetail, DEVICE_GROUPS: drawDeviceGroups,
     DEVICE_LIST: drawDeviceList, DIAGNOSTICS: drawDiagnostics, SELF: drawSelf,
     HISTORY: drawHistory, MENU: drawMenu, EVENTS: drawEvents, SETTINGS: drawSettings,
-    PROBE: drawProbe, SCHEMATIC: drawSchematic,
+    PROBE: drawProbe, SCHEMATIC: drawSchematic, NETWORK: drawNetwork, NET_DEVICE: drawNetDevice,
   }[state.view] || drawDashboard)();
 }
 
@@ -1547,6 +1682,7 @@ function onSchematicTouch(nav) {
 function rowHeightFor() {
   if (state.view === 'DEVICE_LIST') return DEVICE_ROW_H;
   if (state.view === 'DIAGNOSTICS') return CHECK_ROW_H;
+  if (state.view === 'NETWORK') return DEVICE_ROW_H;
   return ROW_H;
 }
 
@@ -1626,14 +1762,37 @@ function onTouch(x, y) {
     }
     case 'MENU': {
       if (nav === 0) { goTo('DASHBOARD'); return; }
-      const row = rowHit(y, ROW_H, MENU_ROWS.length);
+      const row = rowHit(y, MENU_ROW_H, MENU_ROWS.length);
       if (row === 0) goTo('DEVICE_GROUPS');
       else if (row === 1) goTo('DIAGNOSTICS');
       else if (row === 2) goTo('PROBE');
-      else if (row === 3) goTo('HISTORY');
-      else if (row === 4) goTo('SETTINGS');
-      else if (row === 5) goTo('EVENTS');
-      else if (row === 6 && state.reviewing) { state.reviewing = false; goTo('DASHBOARD'); }
+      else if (row === 3) goTo('NETWORK');
+      else if (row === 4) goTo('HISTORY');
+      else if (row === 5) goTo('SETTINGS');
+      else if (row === 6) goTo('EVENTS');
+      else if (row === 7 && state.reviewing) { state.reviewing = false; goTo('DASHBOARD'); }
+      return;
+    }
+    case 'NETWORK': {
+      if (nav === 0) { goTo('MENU'); return; }
+      if (nav === 1) { scroll(-1); return; }
+      if (nav === 2) { scroll(1); return; }
+      if (nav === 3) {
+        // The survey only ever runs because this was pressed.
+        if (state.lan.scanning) lanStop(); else lanStart();
+        draw();
+        return;
+      }
+      const row = rowHit(y, DEVICE_ROW_H, rowsPerPage(DEVICE_ROW_H));
+      const index = row + state.scroll;
+      if (row >= 0 && index < lanDevices().length) { state.lan.selected = index; state.view = 'NET_DEVICE'; draw(); }
+      return;
+    }
+    case 'NET_DEVICE': {
+      const count = lanDevices().length;
+      if (nav === 0) { state.view = 'NETWORK'; draw(); }
+      else if (nav === 1 && count) { state.lan.selected = (state.lan.selected + count - 1) % count; draw(); }
+      else if (nav === 2 && count) { state.lan.selected = (state.lan.selected + 1) % count; draw(); }
       return;
     }
     case 'SCHEMATIC': onSchematicTouch(nav); return;

@@ -62,9 +62,9 @@ constexpr int SCREEN_H = 240;
 // the largest size that still fits their field, so they come out larger.
 constexpr int TEXT = 2;
 
-constexpr int HEADER_H = 26;      // code cell, title, link state
-constexpr int SUBTITLE_Y = 30;    // one line of prose under the band
-constexpr int CONTENT_Y = 50;     // top of the data field
+constexpr int HEADER_H = 14;      // code cell, title and link state, all compact
+constexpr int SUBTITLE_Y = 18;    // one line of prose under the band
+constexpr int CONTENT_Y = 38;     // top of the data field
 constexpr int CONTENT_BOTTOM = 212;
 constexpr int NAV_Y = 216;        // bracketed cells, edge to edge
 constexpr int NAV_H = 22;
@@ -72,7 +72,11 @@ constexpr int NAV_H = 22;
 // The menu draws seven rows unscrolled, so ROW_H x 7 must clear the data
 // field: 22 is the ceiling, and a 18 px slab carries 16 px type with 1 px
 // either side. Device and check rows are two lines, so they need the double.
-constexpr int ROW_H = 22;         // group and menu rows
+constexpr int ROW_H = 22;         // group rows
+// The command menu has eight rows, one more than seven at ROW_H would
+// leave room for, so it keeps its own pitch.
+constexpr int MENU_ROW_H = 21;
+constexpr int MENU_ROWS_SHOWN = 8;
 constexpr int DEVICE_ROW_H = 36;  // two lines: name over detail
 constexpr int CHECK_ROW_H = 36;
 

@@ -11,6 +11,7 @@
 
 #include "config.h"
 #include "display.h"
+#include "lan.h"
 #include "model.h"
 #include "probe.h"
 #include "protocol.h"
@@ -56,6 +57,7 @@ int currentListCount() {
       return count;
     }
     case View::HISTORY: return sessionCount;
+    case View::NETWORK: return lanCount();
     default: return 0;
   }
 }
@@ -64,6 +66,7 @@ int currentRowHeight() {
   switch (view) {
     case View::DEVICE_LIST: return DEVICE_ROW_H;
     case View::DIAGNOSTICS: return CHECK_ROW_H;
+    case View::NETWORK: return DEVICE_ROW_H;
     default: return ROW_H;
   }
 }
@@ -221,7 +224,7 @@ void handleHistoryTouch(int x, int y) {
 
 void handleMenuTouch(int x, int y) {
   if (uiNavHit(x, y) == 0) { goTo(View::DASHBOARD); return; }
-  int row = uiRowHit(y, uiListTop(), ROW_H, 7);
+  int row = uiRowHit(y, uiListTop(), MENU_ROW_H, MENU_ROWS_SHOWN);
   // A row drawn as unavailable must not act when it is touched. The renderer
   // and this switch used to decide that separately, so a greyed row could
   // still navigate.
@@ -230,10 +233,11 @@ void handleMenuTouch(int x, int y) {
     case 0: requestInventory(); goTo(View::DEVICE_GROUPS_VIEW); break;
     case 1: requestDiagnostics(); goTo(View::DIAGNOSTICS); break;
     case 2: goTo(View::PROBE); break;
-    case 3: storageListSessions(); goTo(View::HISTORY); break;
-    case 4: goTo(View::SETTINGS); break;
-    case 5: goTo(View::EVENTS); break;
-    case 6: if (reviewingHistory) returnToLive(); break;
+    case 3: goTo(View::NETWORK); break;  // looking is free; scanning waits for SCAN
+    case 4: storageListSessions(); goTo(View::HISTORY); break;
+    case 5: goTo(View::SETTINGS); break;
+    case 6: goTo(View::EVENTS); break;
+    case 7: if (reviewingHistory) returnToLive(); break;
     default: break;
   }
 }
@@ -263,6 +267,37 @@ void handleProbeTouch(int x, int y) {
       uiRender();
       break;
     }
+    default: break;
+  }
+}
+
+void handleNetworkTouch(int x, int y) {
+  int nav = uiNavHit(x, y);
+  if (nav == 0) { goTo(View::MENU); return; }
+  if (nav == 3) {
+    // The survey only ever runs because this was pressed.
+    if (lanBusy()) lanCancel(); else lanStart();
+    uiRender();
+    return;
+  }
+  if (nav > 0) { handleListNav(nav); return; }
+  int rows = uiRowsPerPage(DEVICE_ROW_H);
+  int row = uiRowHit(y, uiListTop(), DEVICE_ROW_H, rows);
+  if (row < 0) return;
+  int index = row + uiFirstVisibleRow();
+  if (index < 0 || index >= lanCount()) return;
+  lanSelected = index;
+  view = View::NET_DEVICE;
+  uiRender();
+}
+
+void handleNetDeviceTouch(int x, int y) {
+  int nav = uiNavHit(x, y);
+  int count = lanCount();
+  switch (nav) {
+    case 0: view = View::NETWORK; uiRender(); break;  // keeps the scroll position
+    case 1: if (count > 0) { lanSelected = (lanSelected + count - 1) % count; uiRender(); } break;
+    case 2: if (count > 0) { lanSelected = (lanSelected + 1) % count; uiRender(); } break;
     default: break;
   }
 }
@@ -298,6 +333,8 @@ void handleTouch() {
     case View::MENU: handleMenuTouch(x, y); break;
     case View::EVENTS: if (uiNavHit(x, y) == 0) goTo(View::MENU); break;
     case View::SETTINGS: handleSettingsTouch(x, y); break;
+    case View::NETWORK: handleNetworkTouch(x, y); break;
+    case View::NET_DEVICE: handleNetDeviceTouch(x, y); break;
     case View::PROBE: handleProbeTouch(x, y); break;
     default: break;
   }
@@ -409,6 +446,7 @@ void setup() {
 void loop() {
   pumpSerial();
   wifiLoop();
+  lanTick();
   handleTouch();
   updateLinkState();
   requestHelloIfSilent();
@@ -438,6 +476,12 @@ void loop() {
   if (view == View::PROBE && now - lastRepaintAt >= LIST_REDRAW_MIN_MS) {
     lastRepaintAt = now;
     uiRepaint();
+  }
+  // The survey screen follows the survey: the words under the header while it
+  // runs, the list when a device is added or reclassified.
+  if (view == View::NETWORK && now - lastRepaintAt >= LIST_REDRAW_MIN_MS) {
+    lastRepaintAt = now;
+    uiRefreshNetworkView();
   }
   if (repaintPending && now - lastRepaintAt >= LIST_REDRAW_MIN_MS) {
     repaintPending = false;

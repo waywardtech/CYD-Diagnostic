@@ -70,7 +70,7 @@ simulator with the same names and the same geometry.
 | --- | --- | --- |
 | `tracked()` | Text drawn glyph by glyph with a wider advance | Every label, code, verdict and button |
 | `slab()` | A filled block of hue with the label in whichever ink reads on it | Menu rows, status chips, section headings, a verdict that is asserting something |
-| `codeCell()` | A slab sized to exactly one mnemonic | The one thing the chrome fills: the header's code cell |
+| header code cell | A slab sized to exactly one mnemonic, in the compact face | The one thing the chrome fills |
 | `brackets()` | Corner ticks instead of a drawn rectangle | Bounded readouts and empty-state notices |
 | `segments()` | Discrete meter cells, unlit ones shaded from their own hue | Every meter and the boot progress bar |
 
@@ -167,6 +167,15 @@ the left of the header: `SYS`, `DEV`, `DGN`, `CYD`, `LOG`, `CMD`, `EVT`,
 `COM`, `PRB` — and on the detail screen, the metric's own mnemonic, because
 the code in the corner of an instrument should say which instrument it is.
 
+**The header is a caption, not a title bar.** It used to be 26 px of 16 px type
+saying "SYSTEM" above a screen whose code cell already said `SYS`. With the
+readings bigger, that band was the most expensive text on the panel for the
+least information, so it is now 14 px in the compact face: a code cell, the
+screen's name as a caption beside it, and the link state at the right. The 12 px
+that came back went to the tiles (68 to 74 px tall), the detail trace (52 to
+64 px) and one more row in every list. The film's own panels do the same thing:
+the name sits in a narrow band along the edge, and the content is the panel.
+
 **8. Filling a region is a statement, so the chrome barely fills at all.**
 The second version cut the panel to one hue on black and it was still too loud, because the
 problem was never how many colours there were. It was how much of the screen
@@ -251,9 +260,10 @@ Fixed bands, declared once in `firmware/src/config.h` and read by both the
 renderer and the touch router so they cannot drift apart.
 
 ```
-  0 ─ 26   header band: code cell, title, link state, rule at 24
- 30 ─ 46   subtitle: one line of prose, pager or page counter right-aligned
- 50 ─ 212  data field
+  0 ─ 14   header band: code cell, title and link state, all in the compact
+           face, rule at 12
+ 16 ─ 36   subtitle: one line of prose, pager or page counter right-aligned
+ 38 ─ 212  data field
 216 ─ 238  nav: four bracketed cells, 78 px wide on an 80 px stride
 ```
 
@@ -261,14 +271,14 @@ The diagnostics screen spends the first 16 px of the data field on its verdict
 bar; `uiListTop()` is the single source of truth for where a list starts, and
 `main.cpp` calls it rather than recomputing the offset.
 
-Dashboard tiles are 157 × 68 at x `{2, 161}`, y `{50, 122}`, with the summary
+Dashboard tiles are 157 × 74 at x `{2, 161}`, y `{38, 116}`, with the summary
 bar below them. Inside a tile: code band 20 px, reading up to 24 px, column
 chart the rest.
 
 ## Four to a page, seven panels
 
 Six tiles to a page forced the type small. Four fit the same field at 157 ×
-68, which is room for a reading three times the height of the body text — and
+74, which is room for a reading three times the height of the body text — and
 seven panels across two pages means the schematic displaces nothing. Every
 metric still has a panel of its own.
 

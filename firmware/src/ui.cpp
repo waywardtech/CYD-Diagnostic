@@ -9,6 +9,7 @@
 #include "probe.h"
 #include "protocol.h"
 #include "selftest.h"
+#include "lan.h"
 #include "wifi_portal.h"
 
 // Where the primitives draw. Normally the panel itself; while a tile is being
@@ -63,7 +64,7 @@ constexpr int NAV_COUNT = 4;
 // The link state sits in a fixed slot at the right of the header. Sizing it
 // to the current label instead let the title grow into the space a longer one
 // would need, and left residue when STALE was replaced by LIVE.
-constexpr int LINK_SLOT_W = 72;
+constexpr int LINK_SLOT_W = 56;
 
 uint16_t viewHue();  // the card colour of the screen being drawn
 uint16_t viewInk();  // the same hue as ink on black
@@ -241,19 +242,6 @@ void slabCoded(int x, int y, int w, int h, const char* label, const char* code,
   }
 }
 
-// A code cell. The mnemonic is knocked out of a block of the hue just wide
-// enough to hold it, and nothing else on that band fills. This is where the
-// chrome's whole brightness budget goes: measured against one dashboard, the
-// solid header, nav and tile bands were 31% of the panel's pixels while the
-// readings they framed were 0.2%, which is the hierarchy upside down. Returns
-// the cell's width so the caller can lay out beside it.
-int codeCell(int x, int y, int h, const char* label, uint16_t colour) {
-  int w = trackedWidth(label) + 6;
-  gfx->fillRect(x, y, w, h, colour);
-  tracked(x + 3, y + (h - TEXT_H) / 2, label, inkOn(colour), TEXT, 8);
-  return w;
-}
-
 // A tile's caption: the mnemonic in white at the left of the card, the index
 // lifted from the card's own colour at the right. The card is the field, so
 // nothing else has to fill -- on the film's panels the code simply sat in the
@@ -368,6 +356,8 @@ uint16_t viewHue() {
     case View::DIAGNOSTICS:
     case View::MENU:
     case View::SETTINGS:
+    case View::NETWORK:
+    case View::NET_DEVICE:
     case View::SCHEMATIC: return COL_PURPLE;
     case View::PROBE: return COL_GREEN;
     default: return COL_BLUE;
@@ -397,6 +387,8 @@ const char* viewCode() {
     case View::SETTINGS: return "COM";
     case View::PROBE: return "PRB";
     case View::SCHEMATIC: return "SCH";
+    case View::NETWORK:
+    case View::NET_DEVICE: return "NET";
     default: return "---";
   }
 }
@@ -410,8 +402,8 @@ static uint32_t linkKey = 0;
 void drawLinkState() {
   const char* state = reviewingHistory ? "SAVED" : linkLabel();
   uint16_t colour = reviewingHistory ? shade(viewInk(), 3, 5) : linkColour();
-  gfx->fillRect(SCREEN_W - LINK_SLOT_W, 2, LINK_SLOT_W, HEADER_H - 4, COL_BLACK);
-  tracked(SCREEN_W - 3 - trackedWidth(state), 5, state, colour);
+  gfx->fillRect(SCREEN_W - LINK_SLOT_W, 1, LINK_SLOT_W, HEADER_H - 3, COL_BLACK);
+  tracked(SCREEN_W - 3 - trackedWidth(state, 1), 3, state, colour, 1);
   linkKey = hashText(state, colour);
 }
 
@@ -426,13 +418,20 @@ void refreshLinkState() {
 void drawHeader(const char* title) {
   gfx->fillRect(0, 0, SCREEN_W, HEADER_H, COL_BLACK);
 
-  int cell = codeCell(0, 2, HEADER_H - 4, viewCode(), viewHue());
+  // Compact throughout: the code cell says which instrument this is, the
+  // title and the link state are captions, and the readings below get the
+  // 24 px this band used to take.
+  const int cellH = HEADER_H - 3;
+  const int cell = trackedWidth(viewCode(), 1) + 6;
+  gfx->fillRect(0, 1, cell, cellH, viewHue());
+  tracked(3, 1 + (cellH - CHAR_H) / 2, viewCode(), inkOn(viewHue()), 1, 8);
 
   drawLinkState();
 
-  int titleX = cell + 7;
+  int titleX = cell + 6;
   int room = (SCREEN_W - LINK_SLOT_W - 4) - titleX;
-  tracked(titleX, 5, title, COL_WHITE, TEXT, room / trackAdvance(TEXT));
+  tracked(titleX, 1 + (cellH - CHAR_H) / 2, title, viewInk(), 1,
+          room / trackAdvance(1));
 
   // The rule does the work the solid bar used to: it closes the band off from
   // the data field at one pixel instead of twenty rows.
@@ -503,7 +502,7 @@ void drawVerdictBar(int y, const char* text, uint16_t colour) {
 // already say, and it survives on the detail screen where there is room for
 // all three.
 constexpr int TILE_W = 157;
-constexpr int TILE_H = 68;
+constexpr int TILE_H = 74;
 
 // One tile-sized sprite, reused for all six. 104 x 78 x 2 bytes is 16 KB --
 // cheap enough on an ESP32 with no PSRAM, where a full-screen buffer (150 KB)
@@ -775,7 +774,7 @@ constexpr int SCHEMA_Y = CONTENT_Y + 2;
 constexpr int SCHEMA_W = 200;
 constexpr int SCHEMA_H = 100;
 constexpr int FACT_Y = SCHEMA_Y + SCHEMA_H + 4;
-constexpr int FACT_STEP = 18;
+constexpr int FACT_STEP = 20;
 
 static float schematicAngle = 0.0f;
 // Composed off-screen and sent in one write. The previous version erased the
@@ -1077,11 +1076,11 @@ void drawDetailLive() {
     segments(ox + 152, oy + 2, 164, 38, ratio, glow(hue), 16);
     brackets(ox + 150, oy, 168, 42, shade(glow(hue), 3, 5), 7);
   });
-  composeRegion(4, CONTENT_Y + 56, 312, 52, COL_BLACK, [&](int ox, int oy) {
-    drawTrace(ox, oy, 312, 52, series, maximum, glow(hue), shade(glow(hue), 2, 5),
+  composeRegion(4, CONTENT_Y + 56, 312, 64, COL_BLACK, [&](int ox, int oy) {
+    drawTrace(ox, oy, 312, 64, series, maximum, glow(hue), shade(glow(hue), 2, 5),
               COL_BLACK, true);
   });
-  composeRegion(0, CONTENT_Y + 114, SCREEN_W, 40, COL_BLACK, [&](int ox, int oy) {
+  composeRegion(0, CONTENT_Y + 126, SCREEN_W, 40, COL_BLACK, [&](int ox, int oy) {
     drawVerdictBar(oy, line, hue);
     if (extra[0] != '\0') printClipped(ox + 5, oy + 24, extra, 52, COL_PALE);
   });
@@ -1417,13 +1416,187 @@ void renderHistory() {
   drawNav();
 }
 
+// ------------------------------------------------------------------ network
+
+// The words under the header: what the survey is doing, or what it found.
+void netSubtitle(char* out, size_t size, uint16_t& colour) {
+  colour = COL_PALE;
+  switch (lanState()) {
+    case LanState::SCANNING:
+      snprintf(out, size, "%d%%  %s", lanProgress(), lanStatus());
+      colour = viewInk();
+      break;
+    case LanState::NO_WIFI:
+      snprintf(out, size, "NOT ON WI-FI - SEE COM");
+      colour = COL_AMBER;
+      break;
+    case LanState::REFUSED:
+      snprintf(out, size, "NOT A PRIVATE NETWORK");
+      colour = COL_AMBER;
+      break;
+    case LanState::DONE: {
+      uint32_t ago = (millis() - lanFinishedAt()) / 60000;
+      snprintf(out, size, "%d FOUND  %lum AGO", lanCount(), static_cast<unsigned long>(ago));
+      break;
+    }
+    default:
+      snprintf(out, size, WiFi.status() == WL_CONNECTED ? "TAP SCAN TO SURVEY" : "NOT ON WI-FI - SEE COM");
+      colour = WiFi.status() == WL_CONNECTED ? COL_PALE : COL_AMBER;
+      break;
+  }
+}
+
+uint16_t netKindColour(NetKind kind) {
+  switch (kind) {
+    case NetKind::ROUTER: return COL_PURPLE;
+    case NetKind::UNKNOWN: return COL_GRID;
+    case NetKind::PHONE:
+    case NetKind::IOT: return COL_BLUE;
+    default: return COL_BLUE;
+  }
+}
+
+static uint32_t netListKey = 0, netSubKey = 0;
+
+uint32_t netListHash() {
+  uint32_t h = 2166136261u ^ static_cast<uint32_t>(lanCount());
+  for (int i = 0; i < lanCount(); ++i) {
+    const NetDevice& d = lanDevice(i);
+    h = (h ^ static_cast<uint8_t>(d.kind)) * 16777619u;
+    h = hashText(d.name, h);
+    h = (h ^ d.ip[3]) * 16777619u;
+  }
+  return h;
+}
+
+void renderNetwork() {
+  char subtitle[48];
+  uint16_t colour;
+  netSubtitle(subtitle, sizeof(subtitle), colour);
+  drawHeader("NETWORK SURVEY");
+  netSubKey = hashText(subtitle, colour);
+  drawSubtitle(subtitle, colour);
+  netListKey = netListHash();
+
+  const int count = lanCount();
+  if (count == 0) {
+    brackets(4, CONTENT_Y, SCREEN_W - 8, 40, viewInk());
+    tracked(14, CONTENT_Y + 16,
+            lanBusy() ? "LOOKING..." : "NO SURVEY YET", viewInk(), TEXT, 36);
+    drawNav();
+    return;
+  }
+  const int rows = uiRowsPerPage(DEVICE_ROW_H);
+  for (int row = 0; row < rows; ++row) {
+    const int item = scrollOffset + row;
+    if (item >= count) break;
+    const NetDevice& d = lanDevice(item);
+    const int y = CONTENT_Y + row * DEVICE_ROW_H;
+    const int h = DEVICE_ROW_H - 4;
+    // The code cell is the type: three letters on a card of its own colour.
+    const uint16_t card = netKindColour(d.kind);
+    gfx->fillRect(4, y, 44, h, card);
+    tracked(4 + (44 - trackedWidth(lanKindCode(d.kind))) / 2, y + (h - TEXT_H) / 2,
+            lanKindCode(d.kind), inkOn(card), TEXT, 3);
+    char ip[20];
+    snprintf(ip, sizeof(ip), "%u.%u.%u.%u", d.ip[0], d.ip[1], d.ip[2], d.ip[3]);
+    printClipped(54, y + 1, d.name[0] ? d.name : ip, 42, COL_WHITE);
+    char detail[56];
+    const char* maker = d.vendor[0] ? d.vendor : d.randomMac ? "private MAC" : "";
+    snprintf(detail, sizeof(detail), "%s %s%s%s", ip, maker, d.model[0] ? " " : "", d.model);
+    printSmall(54, y + 20, detail, 42, COL_MUTED);
+    gfx->drawFastHLine(4, y + DEVICE_ROW_H - 3, SCREEN_W - 8, shade(viewInk(), 1, 4));
+  }
+  drawPageCounter(scrollOffset + 1, min(scrollOffset + rows, count), count, nullptr);
+  drawNav();
+}
+
+// While a survey runs the words under the header move every moment and the
+// list only when a device appears. So the words are rewritten in place and
+// the list is redrawn only when something in it differs.
+void uiRefreshNetwork() {
+  char subtitle[48];
+  uint16_t colour;
+  netSubtitle(subtitle, sizeof(subtitle), colour);
+  const uint32_t key = hashText(subtitle, colour);
+  if (key != netSubKey) {
+    netSubKey = key;
+    gfx->startWrite();
+    opaqueText = true;
+    printClipped(5, SUBTITLE_Y, subtitle, 40, colour);
+    opaqueText = false;
+    gfx->endWrite();
+  }
+  if (netListHash() != netListKey) uiRepaint();
+}
+
+void netLine(int& y, const char* label, const char* value) {
+  if (value == nullptr || value[0] == '\0') return;
+  printSmall(7, y, label, 8, COL_MUTED);
+  printSmall(7 + 9 * CHAR_W, y, value, 40, COL_PALE);
+  y += 10;
+}
+
+void renderNetDevice() {
+  if (lanSelected < 0 || lanSelected >= lanCount()) {
+    view = View::NETWORK;
+    renderNetwork();
+    return;
+  }
+  const NetDevice& d = lanDevice(lanSelected);
+  drawHeader("DEVICE");
+  char ip[20], mac[20], title[40];
+  snprintf(ip, sizeof(ip), "%u.%u.%u.%u", d.ip[0], d.ip[1], d.ip[2], d.ip[3]);
+  snprintf(title, sizeof(title), "%s", d.name[0] ? d.name : ip);
+  drawSubtitle(title, COL_PALE);
+  drawPageCounter(lanSelected + 1, lanSelected + 1, lanCount(), nullptr);
+
+  int y = CONTENT_Y;
+  y = sectionSlab(y, lanKindName(d.kind), netKindColour(d.kind), 1);
+  netLine(y, "ADDRESS", ip);
+  bool anyMac = false;
+  for (int i = 0; i < 6; ++i) anyMac |= d.mac[i] != 0;
+  if (anyMac) {
+    snprintf(mac, sizeof(mac), "%02X:%02X:%02X:%02X:%02X:%02X", d.mac[0], d.mac[1], d.mac[2],
+             d.mac[3], d.mac[4], d.mac[5]);
+    netLine(y, "MAC", mac);
+  }
+  netLine(y, "MAKER", d.vendor[0] ? d.vendor : d.randomMac ? "hidden: private MAC address" : "");
+  netLine(y, "MODEL", d.model);
+  y += 2;
+
+  y = sectionSlab(y, "SEEN BY", netKindColour(d.kind), 1);
+  char seen[40] = "";
+  if (d.sources & SRC_ARP) strcat(seen, "ARP ");
+  if (d.sources & SRC_MDNS) strcat(seen, "MDNS ");
+  if (d.sources & SRC_SSDP) strcat(seen, "SSDP ");
+  if (d.sources & SRC_NBNS) strcat(seen, "NETBIOS ");
+  if (d.sources & SRC_TCP) strcat(seen, "TCP");
+  netLine(y, "SOURCES", seen);
+  netLine(y, "SERVICES", d.services);
+  y += 2;
+
+  y = sectionSlab(y, "OPEN PORTS", netKindColour(d.kind), 1);
+  char ports[64] = "";
+  for (int i = 0; i < LAN_PORT_COUNT; ++i) {
+    if (!(d.ports & (1u << i))) continue;
+    char one[8];
+    snprintf(one, sizeof(one), "%u ", static_cast<unsigned>(LAN_PORTS[i]));
+    if (strlen(ports) + strlen(one) < sizeof(ports)) strcat(ports, one);
+  }
+  netLine(y, "PORTS", ports[0] ? ports : "none answered");
+  netLine(y, "GREETING", d.banner);
+  netLine(y, "SERVER", d.web);
+  drawNav();
+}
+
 // --------------------------------------------------------------------- menu
 
 const char* kMenuRows[] = {
-    "RESCAN DEVICES",   "RUN DIAGNOSTIC", "PROBE THIS PORT", "SESSION HISTORY",
-    "WI-FI / RESEARCH", "DEVICE CHANGES", "RETURN TO LIVE",
+    "RESCAN DEVICES",   "RUN DIAGNOSTIC", "PROBE THIS PORT", "SURVEY NETWORK",
+    "SESSION HISTORY",  "WI-FI / RESEARCH", "DEVICE CHANGES", "RETURN TO LIVE",
 };
-const char* kMenuCodes[] = {"DEV", "DGN", "PRB", "LOG", "COM", "EVT", "SYS"};
+const char* kMenuCodes[] = {"DEV", "DGN", "PRB", "NET", "LOG", "COM", "EVT", "SYS"};
 constexpr int MENU_ROWS = sizeof(kMenuRows) / sizeof(kMenuRows[0]);
 
 // The menu is six solid blocks of colour. Of everything on the panel this is
@@ -1432,32 +1605,34 @@ constexpr int MENU_ROWS = sizeof(kMenuRows) / sizeof(kMenuRows[0]);
 
 void renderMenu() {
   drawHeader("COMMAND");
-  drawSubtitle("ASK HOST TO RESCAN", COL_PALE);
+  // Eight rows leave no room under them, so the last change takes the
+  // subtitle line, which only ever said what the rows were for.
+  if (eventCount > 0) {
+    const DeviceEvent& latest = events[eventCount - 1];
+    char line[64];
+    snprintf(line, sizeof(line), "LAST CHANGE %s %s", latest.attached ? "+" : "-",
+             latest.name);
+    drawSubtitle(line, latest.attached ? viewInk() : shade(viewInk(), 3, 5));
+  } else {
+    drawSubtitle("ASK HOST TO RESCAN", COL_PALE);
+  }
   for (int row = 0; row < MENU_ROWS; ++row) {
-    int y = CONTENT_Y + row * ROW_H;
+    int y = CONTENT_Y + row * MENU_ROW_H;
     const bool enabled = uiMenuRowEnabled(row);
     if (enabled) {
       // The probe is the one command that is most useful when nothing else
       // works, so it keeps its own colour and is never greyed out.
-      slabCoded(4, y, SCREEN_W - 8, ROW_H - 4, kMenuRows[row], kMenuCodes[row],
+      slabCoded(4, y, SCREEN_W - 8, MENU_ROW_H - 4, kMenuRows[row], kMenuCodes[row],
                 row == 2 ? COL_GREEN : viewHue());
     } else {
       // Disabled rows are drawn, not hidden: the operator should see that the
       // command exists and know why it is unavailable.
-      gfx->fillRect(4, y, SCREEN_W - 8, ROW_H - 4, COL_DIM);
-      int top = y + (ROW_H - 4 - TEXT_H) / 2;
+      gfx->fillRect(4, y, SCREEN_W - 8, MENU_ROW_H - 4, COL_DIM);
+      int top = y + (MENU_ROW_H - 4 - TEXT_H) / 2;
       tracked(7, top, kMenuRows[row], COL_GRID, TEXT, 30);
       tracked(SCREEN_W - 11 - trackedWidth(kMenuCodes[row]), top, kMenuCodes[row],
               COL_GRID, TEXT, 4);
     }
-  }
-  if (eventCount > 0) {
-    const DeviceEvent& latest = events[eventCount - 1];
-    char line[64];
-    snprintf(line, sizeof(line), "LAST CHANGE  %s %s", latest.attached ? "+" : "-",
-             latest.name);
-    printSmall(5, CONTENT_Y + MENU_ROWS * ROW_H + 3, line, 52,
-               latest.attached ? viewInk() : shade(viewInk(), 3, 5));
   }
   drawNav();
 }
@@ -1711,7 +1886,8 @@ void uiAdvanceWireframe() {
 
 bool uiMenuRowEnabled(int row) {
   if (row == 2) return true;  // the probe is never unavailable
-  if (row == 6) return reviewingHistory;
+  if (row == 7) return reviewingHistory;
+  if (row == 3) return true;  // the survey looks at the network, not the host
   if (row <= 1) {
     return hostLink.state == LinkState::LIVE || hostLink.state == LinkState::STALE;
   }
@@ -1789,6 +1965,18 @@ int uiNavLabels(const char* labels[4], uint16_t colours[4]) {
     case View::EVENTS:
       labels[0] = "BACK"; colours[0] = viewInk();
       return 4;
+    case View::NETWORK:
+      labels[0] = "BACK"; colours[0] = viewInk();
+      labels[1] = "UP";
+      labels[2] = "DOWN";
+      labels[3] = lanBusy() ? "STOP" : "SCAN";
+      colours[3] = lanBusy() ? COL_AMBER : viewInk();
+      return 4;
+    case View::NET_DEVICE:
+      labels[0] = "BACK"; colours[0] = viewInk();
+      labels[1] = "PREV";
+      labels[2] = "NEXT";
+      return 4;
     case View::SETTINGS:
       labels[0] = "BACK"; colours[0] = viewInk();
       labels[1] = "WI-FI"; colours[1] = viewInk();
@@ -1821,6 +2009,8 @@ void renderCurrentView() {
     case View::SETTINGS: renderSettings(); break;
     case View::PROBE: renderProbe(); break;
     case View::SCHEMATIC: renderSchematic(); break;
+    case View::NETWORK: renderNetwork(); break;
+    case View::NET_DEVICE: renderNetDevice(); break;
     default: break;
   }
 }
@@ -1832,6 +2022,8 @@ void uiRender() {
   renderCurrentView();
   if (batch) gfx->endWrite();
 }
+
+void uiRefreshNetworkView() { uiRefreshNetwork(); }
 
 void uiRefreshProbe() {
   gfx->startWrite();

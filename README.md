@@ -277,6 +277,17 @@ That is a feature, not a workaround: the agent reads real OS-level sensors
 without the CYD pretending to be a keyboard or exploiting anything, and the
 probe never pretends to be anything at all.
 
+**What that means for "plug it in and see".** Nothing on a host machine talks
+to the CYD unless something there is sending. USB serial is a wire with no
+discovery on it: Windows, macOS and Linux all open a port and then say
+nothing. So a machine either runs one of the agents below, or the CYD can
+only listen and describe what it hears. There is no way around that on this
+hardware, and it is why only one machine ever showed up: it was the one
+running the Python agent.
+
+What can be done is make the agent as small a thing as possible. See
+[no install](#no-install-the-portable-agents).
+
 ## Hardware
 
 - ESP32-2432S028R / ESP32-2432S028 (2.8-inch CYD, 320 × 240)
@@ -379,6 +390,86 @@ agent with `sudo` (or as administrator) if you want those, and the CYD screen
 will say `running elevated`. Unprivileged is the safer default and the panel
 labels what it skipped.
 
+### No install: the portable agents
+
+The Python agent needs Python, `psutil` and `pyserial`. The two files in
+[`host-agent/portable`](host-agent/portable) need none of that. Each is one
+self-contained script that uses only what the operating system already ships,
+needs no administrator rights, writes nothing to disk, and leaves nothing
+behind when you close it.
+
+| Machine | Run | Needs |
+| --- | --- | --- |
+| Windows 10 / 11 | `powershell -ExecutionPolicy Bypass -File cyd-agent.ps1` | Windows PowerShell 5.1 (built in) |
+| macOS | `bash cyd-agent.sh` | bash, awk, sysctl, vm_stat (all built in) |
+| Linux, Raspberry Pi, Libre | `bash cyd-agent.sh` | bash, awk; membership of `dialout` |
+
+Both find the CYD on their own, send `hello` and a snapshot about once a
+second, answer the panel when it asks for `hello` again, and reconnect if the
+cable is pulled. Both have `--stdout` / `-Stdout` to print what they would
+send, which needs no CYD.
+
+There is no pairing. The only one-time step is the USB-serial driver:
+
+- **Windows** installs the CH340 or CP210x driver from Windows Update the first
+  time the board is plugged in. If no new COM port appears in Device Manager,
+  install the maker's driver once.
+- **macOS** needs nothing for most boards; if no `/dev/cu.usbserial-*` appears,
+  install the maker's driver once.
+- **Linux** needs your user in the `dialout` group (`uucp` on Arch):
+  `sudo usermod -aG dialout "$USER"`, then log out and in.
+
+What they send is the dashboard: CPU, memory, storage, network, disk I/O,
+temperature where the OS allows it, battery, and the host's identity for the
+schematic. What they do not send is the device inventory or the diagnostic
+sweep, so DEV and DGN stay empty with a prompt. Run the Python agent where you
+want those.
+
+Machines that cannot run a script (a smart speaker, a games console, a TV, an
+old NeXT) have no way to tell a USB-serial board anything. For those the CYD
+looks at the network instead of the cable: see the next section.
+
+### Seeing everything else: the network survey (NET)
+
+`CMD -> SURVEY NETWORK -> SCAN`. The CYD uses its own Wi-Fi connection (set up
+once from `CMD -> WI-FI`) to list what else is on the local network and guess
+what each one is. Nothing is installed on anything.
+
+| Step | How | What it tells you |
+| --- | --- | --- |
+| ARP | one ARP request per address in the /24 | who is there, and their MAC |
+| mDNS | browse twelve Bonjour service types | Macs, Apple TV, Chromecast, Echo, printers, Pis, with their names and models |
+| SSDP | UPnP search | televisions, routers, media boxes, from their `SERVER` header |
+| NetBIOS | a name query to each host | a Windows PC's own name |
+| Ports | a TCP connect to 16 well-known ports | what each one offers: SSH, SMB, RDP, AirPlay, Cast, JetDirect, PlayStation Remote Play, an iPhone's sync port |
+| Greetings | the SSH banner, an HTTP `Server:` header, a Chromecast's name | the OS (`Raspbian`, `Ubuntu`) and the name a person gave it |
+
+Each device gets a three-letter type (`RTR PC MAC PHN RPI TV SPK CON PRN MED IOT
+NIX ???`) and a detail page with the evidence behind the guess. Tap a row for
+that page. Results are appended to `/lan.ndjson` on the microSD card.
+
+What it does **not** do: log in, guess passwords, send anything beyond a connect
+and a one-line `HEAD`/`GET`, leave the local /24, or run unless you pressed
+SCAN. It refuses any network that is not private address space (`10/8`,
+`172.16/12`, `192.168/16`). Nothing is uploaded.
+
+Limits you should expect:
+
+- **Random MACs.** A modern phone or laptop uses a different MAC on every
+  network, so the maker is hidden. The panel says "private MAC" rather than
+  guessing, and the type falls back on mDNS and open ports.
+- **Sleeping devices.** A phone in power save may miss the first ARP; a second
+  pass runs, but a device that is truly asleep will not be listed.
+- **The vendor table is small.** It is a hand-written subset, not the IEEE
+  registry, so a maker is a hint. Extend `kOui` in `firmware/src/lan.cpp`.
+- **A NeXTcube is a guess.** Open telnet and RPC with nothing modern on top is
+  classed `NIX`; it cannot be told from any other old UNIX host.
+- **It takes time.** Expect 20-60 seconds on a busy network; `STOP` ends it
+  early and keeps what it found.
+- **Not run on a real network yet.** It compiles for both boards and the screens
+  were checked in the simulator against invented devices, but the firmware has
+  not been flashed and no survey has run on real hardware.
+
 ## Development
 
 ```bash
@@ -406,7 +497,10 @@ keystrokes, command history, or environment variables. The host id is a
 pseudonymous digest, not a serial number. Network-touching checks are opt-in.
 Nothing is uploaded: the data goes down a USB cable to a display on your desk.
 
-`RESEARCH` is the single exception and is never automatic. Tapping it sends
+The network survey touches only your own local network, only when you press
+SCAN, and keeps its results on the CYD's microSD card.
+
+`RESEARCH` is the one thing that leaves the network and is never automatic. Tapping it sends
 only the reported hardware model to a public documentation endpoint. The
 firmware uses HTTPS without certificate pinning, because an ESP32 cannot carry
 a trust store — use it on a network you trust. Wi-Fi credentials are stored in
@@ -414,6 +508,16 @@ the CYD's own NVS and never leave it.
 
 ## Known limits
 
+- The portable agents were run on Windows 10 and on Linux (a Libre Computer
+  board), including against a pseudo-terminal that played the CYD. The macOS
+  path was exercised only against recorded sample output of `top`, `vm_stat`,
+  `netstat`, `pmset` and `sysctl`, not on a Mac, and the CYD itself was not
+  attached to the Windows machine when they were written. Treat both as
+  untested on real hardware until you have run them there.
+- The network survey is built but untested on a real network (see above), and
+  the simulator's device list is invented.
+- If the CYD sends several different commands in the same instant, the
+  portable shell agent can drop one of them. The firmware sends one at a time.
 - The pinout is the common ESP32-2432S028R. Confirm display, touch and microSD
   wiring against your particular board before flashing.
 - The ST7789 build target is written from the published wiring for that
