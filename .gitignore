@@ -12,3 +12,6 @@ __pycache__/
 CYD-System-Inspector.zip
 
 dist/
+
+# Generated at build time from host-agent/portable
+firmware/src/agent_bundle.gen.cpp

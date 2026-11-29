@@ -118,8 +118,8 @@ constexpr uint32_t LIST_REDRAW_MIN_MS = 400; // ceiling on list and probe repain
 // caution, which lit most of the dashboard on a perfectly healthy machine.
 constexpr float LEVEL_CAUTION = 0.78f;
 constexpr float LEVEL_CRITICAL = 0.90f;
-constexpr uint32_t PROBE_OFFER_MS = 15000;   // silence before the dashboard
-                                             // suggests the port probe
+constexpr uint32_t SETUP_OFFER_MS = 4000;    // silence before the dashboard
+                                             // offers to set up an agent
 
 // ---------------------------------------------------------------------------
 // Palette: flat, saturated, and deliberately small.

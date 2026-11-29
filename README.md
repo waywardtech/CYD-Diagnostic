@@ -123,12 +123,12 @@ Everything above assumes a cooperating host running the agent. This is the
 other case: the cable goes *somewhere*, and either nothing answers or
 something answers in a language the inspector does not speak.
 
-Tap **CMD → PROBE THIS PORT**, or just wait — after fifteen seconds of silence
-the dashboard subtitle turns yellow and becomes a button:
+Tap **CMD → PROBE THIS PORT**, or from the setup screen's **PROBE** button
+(below). With no host reporting, the dashboard subtitle offers setup after
+four seconds, and the probe is one tap further on:
 
 ```
-  NO DATA - TAP TO PROBE PORT          (nothing has arrived)
-  UNKNOWN TRAFFIC - TAP TO PROBE       (bytes, but not our protocol)
+  NO AGENT - TAP SETUP                 (nothing is reporting; see SET)
 ```
 
 ### Scenario one: the hotel "charging" port
@@ -285,8 +285,9 @@ only listen and describe what it hears. There is no way around that on this
 hardware, and it is why only one machine ever showed up: it was the one
 running the Python agent.
 
-What can be done is make the agent as small a thing as possible. See
-[no install](#no-install-the-portable-agents).
+What can be done is make the agent as small a thing as possible, and let the
+CYD hand it over. See [no install](#no-install-the-portable-agents) and
+[setting up a new computer from the CYD](#setting-up-a-new-computer-from-the-cyd-set).
 
 ## Hardware
 
@@ -425,6 +426,123 @@ schematic. What they do not send is the device inventory or the diagnostic
 sweep, so DEV and DGN stay empty with a prompt. Run the Python agent where you
 want those.
 
+### Setting up a new computer from the CYD (SET)
+
+The CYD cannot show up as a USB drive and pop an installer open: the ESP32 on
+this board has no USB device mode (the cable ends at a CH340 serial chip) and
+the microSD slot is not reachable from the USB port. Modern Windows, macOS and
+Linux also refuse to run anything from a drive by themselves. What it can do
+is carry the agent and its installer inside its own firmware and serve them
+over Wi-Fi, with one line pasted on the new computer, once.
+
+1. On the CYD with no agent running, the dashboard says `NO AGENT - TAP SETUP`.
+   Tap it (or `CMD -> WI-FI / RESEARCH -> SETUP`).
+2. **The CYD first tries the Wi-Fi it has saved.** If that answers within a few
+   seconds it serves on your own network: the screen shows the address, the name
+   `cyd.local`, a six-digit **code**, and a QR code of the full address. Any
+   computer on that network can use it; nothing needs joining, and the computer
+   keeps its internet.
+3. **If it cannot join** (a different place, no saved network, the router is
+   off), it puts up its own hotspot instead: `CYD-INSPECTOR`, with a **key that
+   is new every time**, shown with the code and a QR code that joins the
+   network from a phone. Join it from the new computer first.
+4. Open `http://<address>/<code>` in a browser. The page works out the
+   computer's operating system and shows one line to paste, with a link to read
+   the script first:
+
+   | Computer | Line |
+   | --- | --- |
+   | Windows | `powershell -NoProfile -ExecutionPolicy Bypass -Command "irm http://<address>/<code>/setup.ps1 \| iex"` |
+   | macOS, Linux, Pi | `curl -fsSL http://<address>/<code>/setup.sh \| bash` |
+
+5. That is all. The script copies the agent into your user folder, has it start
+   at login, and starts it. The panel's status line (`PAGE` or `JOINED`,
+   `SCRIPT`, `AGENT`) ticks over as it goes, the setup server switches itself
+   off when the agent begins talking, and the dashboard goes live.
+
+**Headless machines.** A computer you can only reach by SSH, or that has no
+browser, does not need the page. The screen prints the line for it:
+
+```
+curl -fsSL http://<address>/<code>/i | bash          # or: wget -qO- ... | bash
+```
+
+`/i` picks the right script itself (PowerShell gets `setup.ps1`, everything
+else `setup.sh`). Fetching `http://<address>/<code>` with curl, wget or
+PowerShell returns the same instructions as plain text instead of a web page,
+and `.../setup.sh` and `.../setup.ps1` are there to read before running. The
+installer needs no root, installs to the user's own folder, and on Linux asks
+for a user systemd service so it also runs on a Pi that nobody logs into. If
+`cyd.local` does not resolve (no Avahi/Bonjour), use the IP address on the
+screen.
+
+**Choosing a different Wi-Fi.** The page has a "Join a Wi-Fi network instead"
+link, and the **WI-FI** button on the setup screen does the other half: from the
+saved network it starts the hotspot so a different one can be chosen, and from
+the hotspot it tries the saved network again. The Wi-Fi page lists the networks
+the CYD can see and takes a password; it is stored on the CYD only, the CYD
+joins, and the screen shows the new address (or the hotspot again if it could
+not join).
+
+**Finding it without the screen.** On a network the CYD also announces itself
+as a UPnP device, so on Windows it appears in Explorer's *Network* folder as
+"CYD System Inspector"; double-clicking opens the front door, which asks for the
+code. macOS and most Linux file managers do not list a bare web service, so
+there use the address, the name or the QR code.
+
+**Later connects need nothing.** The agent is already installed and starts at
+login; it finds the CYD when it is plugged in and reconnects after an unplug.
+The panel only offers setup when nothing is reporting, so a machine that is set
+up never sees it. Opening the setup screen while an agent is talking says so
+and offers `START` only to add another computer.
+
+What the installer touches, all in the user's own account and with no
+administrator rights:
+
+| | Windows | macOS | Linux |
+| --- | --- | --- | --- |
+| Agent | `%LOCALAPPDATA%\CYD-Inspector` | `~/.local/share/cyd-inspector` | `~/.local/share/cyd-inspector` |
+| Starts at login | a scheduled task (a Run key if tasks are blocked) | a LaunchAgent | a systemd user service (an autostart entry without systemd) |
+| Undo | `uninstall.ps1` in that folder | `uninstall.sh` in that folder | `uninstall.sh` in that folder |
+
+The agent itself is the portable one above: read-only, and it sends only down
+the USB cable.
+
+**What protects it.** Two different risks, two different answers.
+
+- *A script served over an open network can be swapped by anyone nearby, and
+  then you would run it.* So the hotspot is WPA2 with a key generated on the
+  board, shown only on its screen, never stored. Being in the room with the
+  CYD is what lets a computer join, and the Wi-Fi password typed into the form
+  travels encrypted too.
+- *On your own network anyone can reach port 80.* So every address carries the
+  six-digit code, which is only on the screen: the installer and the Wi-Fi form
+  are not served to a request without it, five wrong codes lock it for a
+  minute, and the code and key change each time setup starts. The only thing
+  served without the code is the UPnP description, which points at the front
+  door and holds nothing.
+
+What this does **not** do on a home network: authenticate the CYD to the
+computer. The page is plain HTTP, so another device on that network that
+answered for `cyd.local` could serve a different script to someone who typed
+the name. Use the IP address from the screen (a device would have to take over
+that address), or use the hotspot, anywhere you do not trust the network. The
+setup server is up only while the setup screen is open, allows nothing but the
+four files, the Wi-Fi form and the discovery document, and comes down when you
+leave, press `STOP`, or an agent starts talking.
+
+**Limits.** While setup is up the CYD's Wi-Fi radio is in use, so a survey is
+cancelled, and in hotspot mode it is off your home Wi-Fi. A computer joined to
+the hotspot has no internet until it rejoins its usual network; the agent does
+not need it. The two scripts were run in dry runs against a local web server
+standing in for the CYD, including the address and code being filled in by
+the server and a copy with no address refusing to run; the registration step
+(task, LaunchAgent, systemd unit) has not been run on a real Windows, macOS or
+Linux machine. The CYD's own server (code check, plain-text path, Wi-Fi list),
+its mDNS name and UPnP entry, and the QR code have not been run on a board and
+a second computer yet. The simulator shows a placeholder QR pattern that will
+not scan.
+
 Machines that cannot run a script (a smart speaker, a games console, a TV, an
 old NeXT) have no way to tell a USB-serial board anything. For those the CYD
 looks at the network instead of the cable: see the next section.
@@ -475,6 +593,9 @@ Limits you should expect:
 ```bash
 cd host-agent && python -m pytest        # 42 tests, no hardware required
 cd firmware   && pio run                 # builds both panel variants
+# every build first regenerates firmware/src/agent_bundle.gen.cpp from
+# host-agent/portable (tools/embed_agents.py), so the CYD always carries the
+# agent and installer that are in the tree. The file is not committed.
 python -m http.server 8777 --directory simulator   # look at all ten screens
 ```
 
@@ -516,6 +637,10 @@ the CYD's own NVS and never leave it.
   untested on real hardware until you have run them there.
 - The network survey is built but untested on a real network (see above), and
   the simulator's device list is invented.
+- The setup server (LAN and hotspot modes, the code check, the plain-text path,
+  mDNS, UPnP), the QR code and the installers' login-start registration are
+  built and checked in pieces (see "Limits" under SET) but have not been run
+  together on a board and a second computer.
 - If the CYD sends several different commands in the same instant, the
   portable shell agent can drop one of them. The firmware sends one at a time.
 - The pinout is the common ESP32-2432S028R. Confirm display, touch and microSD

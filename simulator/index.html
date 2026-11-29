@@ -144,6 +144,7 @@ const TILE_METRIC = ['CPU', 'CPU', 'MEMORY', 'DISK', 'NETWORK', 'TEMPERATURE',
 // ---------------------------------------------------------------------------
 const state = {
   view: 'DASHBOARD',
+  install: { mode: 'OFF', key: '', code: '', joined: false, page: false, script: false, agent: false },
   metric: 'CPU',
   group: 0,
   scroll: 0,
@@ -537,7 +538,7 @@ const VIEW_CODE = {
   DASHBOARD: 'SYS', DETAIL: null, DEVICE_GROUPS: 'DEV', DEVICE_LIST: 'DEV',
   DIAGNOSTICS: 'DGN', SELF: 'CYD', HISTORY: 'LOG', MENU: 'CMD',
   EVENTS: 'EVT', SETTINGS: 'COM', PROBE: 'PRB', SCHEMATIC: 'SCH',
-  NETWORK: 'NET', NET_DEVICE: 'NET',
+  NETWORK: 'NET', NET_DEVICE: 'NET', INSTALL: 'SET',
 };
 // A screen owns one card colour. Blue is a measured load, purple is flow,
 // structure and the things you act on, and green belongs to the port probe
@@ -545,7 +546,7 @@ const VIEW_CODE = {
 function viewHue() {
   switch (state.view) {
     case 'DIAGNOSTICS': case 'MENU': case 'SETTINGS': case 'SCHEMATIC':
-    case 'NETWORK': case 'NET_DEVICE': return C.purple;
+    case 'NETWORK': case 'NET_DEVICE': case 'INSTALL': return C.purple;
     case 'PROBE': return C.green;
     default: return C.blue;
   }
@@ -609,7 +610,11 @@ function navLabels() {
     case 'NETWORK': return [['BACK', viewInk()], ['UP', C.pale], ['DOWN', C.pale],
       state.lan.scanning ? ['STOP', C.amber] : ['SCAN', viewInk()]];
     case 'NET_DEVICE': return [['BACK', viewInk()], ['PREV', C.pale], ['NEXT', C.pale], null];
-    case 'SETTINGS': return [['BACK', viewInk()], ['WI-FI', viewInk()], ['INFO', viewInk()], null];
+    case 'SETTINGS': return [['BACK', viewInk()], ['WI-FI', viewInk()], ['INFO', viewInk()],
+      ['SETUP', viewInk()]];
+    case 'INSTALL': return [['BACK', viewInk()],
+      state.install.mode !== 'OFF' ? ['STOP', C.amber] : ['START', viewInk()],
+      ['WI-FI', viewInk()], ['PROBE', C.green]];
     case 'PROBE': return [['BACK', C.green], ['BAUD', C.green], ['POKE', C.amber], ['SAVE', C.green]];
     case 'SCHEMATIC': return [['BACK', viewInk()], null, null, null];
     default: return [null, null, null, null];
@@ -660,15 +665,12 @@ function metricText(metric) {
 }
 
 // True once the panel has waited long enough with no host to be worth
-// offering the probe, mirroring uiProbeOffered() in the firmware.
-function probeOffered() { return !state.host && !state.link.snapshots; }
+// offering setup, mirroring uiSetupOffered() in the firmware. The probe is one
+// tap further on, from the setup screen.
+function setupOffered() { return !state.host && !state.link.snapshots; }
 
 function dashboardSubtitle() {
-  if (!state.host) {
-    return state.probe && PROBE_SCENARIOS[state.probe.scenario].text
-      ? 'UNKNOWN TRAFFIC - TAP TO PROBE'
-      : 'NO DATA - TAP TO PROBE PORT';
-  }
+  if (!state.host) return 'NO AGENT - TAP SETUP';
   if (state.health.length) return state.health[0];
   return state.host.model ? `${state.host.name} - ${state.host.model}` : state.host.name;
 }
@@ -883,7 +885,7 @@ function dashboardSummary() {
 function drawDashboard() {
   header('SYSTEM');
   subtitle(dashboardSubtitle(),
-    state.health.length ? C.amber : probeOffered() ? C.green : C.pale);
+    state.health.length ? C.amber : setupOffered() ? viewInk() : C.pale);
   drawPager();
   for (let i = 0; i < TILES_PER_PAGE; i++) drawTile(i);
   dashboardSummary();
@@ -1317,7 +1319,15 @@ function drawSettings() {
   subtitle('PASSWORDS STAY HERE');
   let y = CONTENT_Y;
   y = sectionSlab(y, 'NETWORK', viewHue());
-  small('offline - logging still active', 7, y, 52 * CHAR_W, C.pale);
+  if (state.install.mode === 'HOTSPOT') {
+    small(`JOIN CYD-INSPECTOR  KEY ${state.install.key}`, 7, y, 52 * CHAR_W, viewInk());
+    y += 10;
+    small(`Then open ${installUrl()}/wifi`, 7, y, 52 * CHAR_W, C.pale);
+  } else if (state.install.mode === 'LAN') {
+    small(`Open ${installUrl()}/wifi`, 7, y, 52 * CHAR_W, viewInk());
+  } else {
+    small('offline - logging still active', 7, y, 52 * CHAR_W, C.pale);
+  }
   y += 12;
   y = sectionSlab(y, 'HOST MODEL', viewHue());
   small(state.host && state.host.model ? state.host.model : 'not supplied',
@@ -1338,6 +1348,165 @@ function drawSettings() {
   drawNav();
 }
 
+
+// ---------------------------------------------------------------------------
+// Setup: how a new computer gets the agent. The firmware tries the saved Wi-Fi
+// and serves there (also as cyd.local and as a UPnP device); if that does not
+// answer it puts up its own hotspot, protected by a key that is new each time.
+// Every address carries a six-digit code that is only on the screen. Here the
+// network, key, code and the three steps are invented and tick over on a
+// timer so the screen can be seen working, and the saved Wi-Fi always answers.
+// THE QR CODE IS A PLACEHOLDER PATTERN and will not scan: only the board
+// draws a real one.
+let installTimers = [];
+const HOME_WIFI = { ssid: 'HOME-WIFI', ip: '192.168.1.42' };
+
+function installSecrets() {
+  const alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  let key = '';
+  for (let i = 0; i < 8; i++) key += alphabet[Math.floor(Math.random() * alphabet.length)];
+  const code = String(Math.floor(Math.random() * 1000000)).padStart(6, '0');
+  return { key, code };
+}
+
+function installClear() {
+  installTimers.forEach(clearTimeout);
+  installTimers = [];
+}
+
+function installAfter(ms, fn) {
+  installTimers.push(setTimeout(() => {
+    fn();
+    if (state.view === 'INSTALL') draw();
+  }, ms));
+}
+
+function installSteps(steps) {
+  steps.forEach(([field, ms]) => installAfter(ms, () => { state.install[field] = true; }));
+}
+
+function installStart() {
+  installClear();
+  const keep = state.install.code ? state.install : installSecrets();
+  state.install = { mode: 'CONNECTING', key: keep.key, code: keep.code,
+    joined: false, page: false, script: false, agent: false };
+  installAfter(2000, () => {
+    state.install.mode = 'LAN';
+    installSteps([['page', 2000], ['script', 4000], ['agent', 5500]]);
+  });
+}
+
+function installHotspot() {
+  installClear();
+  const keep = state.install.code ? state.install : installSecrets();
+  state.install = { mode: 'HOTSPOT', key: keep.key, code: keep.code,
+    joined: false, page: false, script: false, agent: false };
+  installSteps([['joined', 2000], ['page', 3500], ['script', 5000], ['agent', 6500]]);
+}
+
+function installStop() {
+  installClear();
+  state.install = { mode: 'OFF', key: '', code: '', joined: false, page: false, script: false, agent: false };
+}
+
+function installSubtitle() {
+  const I = state.install;
+  if (I.mode === 'OFF') return state.host ? ['AGENT CONNECTED', viewInk()] : ['SETUP IS OFF', C.amber];
+  if (I.mode === 'CONNECTING') return ['TRYING YOUR WI-FI', C.pale];
+  if (I.agent) return ['AGENT FETCHED', viewInk()];
+  if (I.script) return ['SCRIPT FETCHED', viewInk()];
+  if (I.page) return ['PAGE OPENED', viewInk()];
+  return I.mode === 'HOTSPOT'
+    ? [I.joined ? 'JOINED - OPEN PAGE' : 'JOIN THIS NETWORK', C.pale]
+    : ['OPEN THE ADDRESS', C.pale];
+}
+
+function drawQrPlaceholder(x, y, scale) {
+  const n = 29, quiet = 2 * scale;
+  rect(x, y, n * scale + 2 * quiet, n * scale + 2 * quiet, C.white);
+  let seed = 0x2f6b;
+  const bit = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return (seed >> 16) & 1; };
+  const finder = (r, c) => {
+    const d = Math.max(Math.abs(r - 3), Math.abs(c - 3));
+    return d === 3 || d <= 1;
+  };
+  for (let r = 0; r < n; r++) {
+    for (let c = 0; c < n; c++) {
+      let dark;
+      if (r < 7 && c < 7) dark = finder(r, c);
+      else if (r < 7 && c >= n - 7) dark = finder(r, c - (n - 7));
+      else if (r >= n - 7 && c < 7) dark = finder(r - (n - 7), c);
+      else if ((r < 8 && c < 8) || (r < 8 && c >= n - 8) || (r >= n - 8 && c < 8)) dark = false;
+      else dark = bit() === 1;
+      if (dark) rect(x + quiet + c * scale, y + quiet + r * scale, scale, scale, C.black);
+    }
+  }
+}
+
+function installAddress() {
+  return state.install.mode === 'HOTSPOT' ? '192.168.4.1' : HOME_WIFI.ip;
+}
+
+function installUrl() { return `http://${installAddress()}/${state.install.code}`; }
+
+function drawAddressText(text, x, y) {
+  if (text.length <= 14) clipped(text, x, y, 28 * CHAR_W, C.white);
+  else clipped(text, x, y, 28 * CHAR_W, C.white, 1);
+}
+
+function drawInstall() {
+  header('SETUP');
+  const I = state.install;
+  const [text, colour] = installSubtitle();
+  subtitle(text, colour);
+  if (I.mode === 'HOTSPOT' || I.mode === 'LAN') {
+    drawQrPlaceholder(6, 42, 4);
+    const x = 146;
+    if (I.mode === 'HOTSPOT') {
+      small('NETWORK', x, 44, 28 * CHAR_W, C.muted);
+      clipped('CYD-INSPECTOR', x, 54, 26 * CHAR_W, C.white);
+      small('KEY', x, 72, 28 * CHAR_W, C.muted);
+      tracked(I.key, x, 82, C.white, 3, 8);
+      small('THEN OPEN', x, 110, 28 * CHAR_W, C.muted);
+      drawAddressText(installAddress(), x, 120);
+      small('CODE', x, 138, 28 * CHAR_W, C.muted);
+      tracked(I.code, x, 148, C.white, 3, 6);
+    } else {
+      small('WI-FI', x, 44, 28 * CHAR_W, C.muted);
+      clipped(HOME_WIFI.ssid, x, 54, 26 * CHAR_W, C.white);
+      small('ADDRESS', x, 72, 28 * CHAR_W, C.muted);
+      drawAddressText(installAddress(), x, 82);
+      small('OR NAME', x, 100, 28 * CHAR_W, C.muted);
+      clipped('cyd.local', x, 110, 28 * CHAR_W, C.white);
+      small('CODE', x, 128, 28 * CHAR_W, C.muted);
+      tracked(I.code, x, 138, C.white, 3, 6);
+    }
+    const first = I.mode === 'HOTSPOT' ? I.joined : I.page;
+    [[I.mode === 'HOTSPOT' ? 'JOINED' : 'PAGE', first], ['SCRIPT', I.script], ['AGENT', I.agent]]
+      .forEach(([label, done], i) => {
+        small(label.padEnd(7) + (done ? 'YES' : '-'), 6 + i * 106, 182, 17 * CHAR_W,
+          done ? viewInk() : C.muted);
+      });
+    small(`Open ${installUrl()}`, 6, 194, 52 * CHAR_W, C.pale);
+    small(`curl -fsSL ${installUrl()}/i | bash`, 6, 204, 52 * CHAR_W, C.pale);
+  } else if (I.mode === 'CONNECTING') {
+    small('Joining your saved Wi-Fi network:', 16, 64, 52 * CHAR_W, C.pale);
+    clipped(HOME_WIFI.ssid, 16, 80, 44 * CHAR_W, C.white);
+    small('If it does not answer, the CYD starts its', 16, 108, 52 * CHAR_W, C.pale);
+    small('own hotspot instead.', 16, 120, 52 * CHAR_W, C.pale);
+  } else if (state.host) {
+    tracked('THIS COMPUTER IS SET UP', 16, 70, viewInk(), TEXT, 24);
+    small('The agent is running and the CYD is showing it.', 16, 100, 52 * CHAR_W, C.pale);
+    small('Nothing to install. Unplug and replug later and', 16, 116, 52 * CHAR_W, C.pale);
+    small('it reconnects by itself.', 16, 128, 52 * CHAR_W, C.pale);
+    small('To set up another computer, tap START.', 16, 152, 52 * CHAR_W, C.pale);
+  } else {
+    small('Tap START to set up a new computer. The CYD', 16, 64, 52 * CHAR_W, C.pale);
+    small('joins your saved Wi-Fi, or starts its own hotspot', 16, 76, 52 * CHAR_W, C.pale);
+    small('if it cannot.', 16, 88, 52 * CHAR_W, C.pale);
+  }
+  drawNav();
+}
 
 // ---------------------------------------------------------------------------
 // Port probe. The fingerprint table and the scoring are ported from
@@ -1622,6 +1791,7 @@ function draw() {
     DEVICE_LIST: drawDeviceList, DIAGNOSTICS: drawDiagnostics, SELF: drawSelf,
     HISTORY: drawHistory, MENU: drawMenu, EVENTS: drawEvents, SETTINGS: drawSettings,
     PROBE: drawProbe, SCHEMATIC: drawSchematic, NETWORK: drawNetwork, NET_DEVICE: drawNetDevice,
+    INSTALL: drawInstall,
   }[state.view] || drawDashboard)();
 }
 
@@ -1660,7 +1830,12 @@ function rowHit(y, rowHeight, rows) {
   return (index < 0 || index >= rows) ? -1 : index;
 }
 
-function goTo(view) { state.view = view; state.scroll = 0; draw(); }
+function goTo(view) {
+  // As in the firmware, the setup network is up only while its screen is.
+  if (state.install.mode !== 'OFF' && view !== 'INSTALL' && view !== 'SETTINGS') installStop();
+  if (view === 'INSTALL' && state.install.mode === 'OFF' && !state.host) installStart();
+  state.view = view; state.scroll = 0; draw();
+}
 
 function listCount() {
   switch (state.view) {
@@ -1702,7 +1877,7 @@ function onTouch(x, y) {
         draw();
         return;
       }
-      if (probeOffered() && y >= SUBTITLE_Y - 4 && y < CONTENT_Y) { goTo('PROBE'); return; }
+      if (setupOffered() && y >= SUBTITLE_Y - 4 && y < CONTENT_Y) { goTo('INSTALL'); return; }
       const tile = tileHit(x, y);
       // A tap on a chart opens that chart, so a tap on the schematic opens
       // the schematic -- large, on its own screen.
@@ -1823,7 +1998,15 @@ function onTouch(x, y) {
       return;
     case 'SETTINGS':
       if (nav === 0) goTo('MENU');
+      else if (nav === 1) { installHotspot(); draw(); }
+      else if (nav === 3) goTo('INSTALL');
       else draw();
+      return;
+    case 'INSTALL':
+      if (nav === 0) goTo('DASHBOARD');
+      else if (nav === 1) { if (state.install.mode !== 'OFF') installStop(); else installStart(); draw(); }
+      else if (nav === 2) { if (state.install.mode === 'HOTSPOT') installStart(); else installHotspot(); draw(); }
+      else if (nav === 3) goTo('PROBE');
       return;
     default:
       goTo('DASHBOARD');

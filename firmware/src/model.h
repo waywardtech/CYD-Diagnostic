@@ -25,6 +25,7 @@ enum class View : uint8_t {
   SCHEMATIC,
   NETWORK,
   NET_DEVICE,
+  INSTALL,
 };
 
 enum class Metric : uint8_t {

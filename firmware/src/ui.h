@@ -67,12 +67,18 @@ void uiResetScroll();
 // worth offering; the dashboard subtitle becomes that offer and a touch
 // target. uiProbeBusy() paints a one-line overlay during the blocking
 // actions, so a second of autobaud sampling does not look like a hang.
-bool uiProbeOffered();
+bool uiSetupOffered();
 void uiProbeBusy(const char* message);
 
 // Network survey. uiRefreshNetworkView() redraws only what changed while a
 // survey is running; the rest of the screen is left alone.
 void uiRefreshNetworkView();
+
+// Setup screen. Redraws only what changed while a computer joins the setup
+// network and fetches the installer; returns true when the whole screen has
+// to be drawn again (the network came up or went down).
+bool uiInstallNeedsRender();
+void uiRefreshInstallView();
 
 // Diagnostics list filter: show only warn/fail rows.
 void uiToggleProblemFilter();

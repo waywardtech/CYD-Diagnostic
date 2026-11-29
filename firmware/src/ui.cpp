@@ -9,6 +9,8 @@
 #include "probe.h"
 #include "protocol.h"
 #include "selftest.h"
+#include <qrcode.h>
+
 #include "lan.h"
 #include "wifi_portal.h"
 
@@ -358,6 +360,7 @@ uint16_t viewHue() {
     case View::SETTINGS:
     case View::NETWORK:
     case View::NET_DEVICE:
+    case View::INSTALL:
     case View::SCHEMATIC: return COL_PURPLE;
     case View::PROBE: return COL_GREEN;
     default: return COL_BLUE;
@@ -389,6 +392,7 @@ const char* viewCode() {
     case View::SCHEMATIC: return "SCH";
     case View::NETWORK:
     case View::NET_DEVICE: return "NET";
+    case View::INSTALL: return "SET";
     default: return "---";
   }
 }
@@ -888,12 +892,11 @@ void dashboardSubtitle(char* out, size_t size) {
   if (!host.valid) {
     // After a while of silence, stop repeating the obvious and offer to find
     // out what the cable is actually connected to.
-    if (uiProbeOffered()) {
-      snprintf(out, size, probeReport.totalBytes > 0 ? "UNKNOWN TRAFFIC - TAP TO PROBE"
-                                                     : "NO DATA - TAP TO PROBE PORT");
+    if (uiSetupOffered()) {
+      snprintf(out, size, "NO AGENT - TAP SETUP");
       return;
     }
-    snprintf(out, size, "NO HOST - START THE AGENT");
+    snprintf(out, size, "WAITING FOR HOST");
     return;
   }
   if (context.healthCount > 0) {
@@ -949,7 +952,7 @@ void renderDashboard() {
   dashboardSubtitle(subtitle, sizeof(subtitle));
   drawHeader("SYSTEM");
   uint16_t subtitleColour = displayed().healthCount > 0 ? COL_AMBER
-                            : uiProbeOffered()          ? COL_GREEN
+                            : uiSetupOffered()          ? viewInk()
                                                         : COL_PALE;
   subtitleKey = hashText(subtitle, subtitleColour);
   drawSubtitle(subtitle, subtitleColour);
@@ -967,7 +970,7 @@ void refreshDashboard() {
   char subtitle[96];
   dashboardSubtitle(subtitle, sizeof(subtitle));
   uint16_t colour = displayed().healthCount > 0 ? COL_AMBER
-                    : uiProbeOffered()          ? COL_GREEN
+                    : uiSetupOffered()          ? viewInk()
                                                 : COL_PALE;
   uint32_t key = hashText(subtitle, colour);
   if (key != subtitleKey) {
@@ -1658,6 +1661,190 @@ void renderEvents() {
   drawNav();
 }
 
+// ------------------------------------------------------------------ install
+
+bool installLive() { return hostLink.state == LinkState::LIVE; }
+
+// What the screen is showing, as one number: which mode the setup server is
+// in, and whether an agent is talking. When it changes the whole screen is
+// redrawn.
+static uint32_t installStateShown = 0;
+
+uint32_t installStateNow() {
+  return static_cast<uint32_t>(portalMode()) | (installLive() ? 0x10u : 0u);
+}
+
+// The words under the header follow a computer through the steps.
+void installSubtitle(char* out, size_t size, uint16_t& colour) {
+  colour = COL_PALE;
+  const PortalMode mode = portalMode();
+  if (mode == PortalMode::OFF) {
+    snprintf(out, size, installLive() ? "AGENT CONNECTED" : "SETUP IS OFF");
+    colour = installLive() ? viewInk() : COL_AMBER;
+  } else if (mode == PortalMode::CONNECTING) {
+    snprintf(out, size, "TRYING YOUR WI-FI");
+  } else if (portalAgentFetched()) {
+    snprintf(out, size, "AGENT FETCHED");
+    colour = viewInk();
+  } else if (portalSetupFetched()) {
+    snprintf(out, size, "SCRIPT FETCHED");
+    colour = viewInk();
+  } else if (portalPageOpened()) {
+    snprintf(out, size, "PAGE OPENED");
+    colour = viewInk();
+  } else if (mode == PortalMode::HOTSPOT) {
+    snprintf(out, size, portalClients() > 0 ? "JOINED - OPEN PAGE" : "JOIN THIS NETWORK");
+  } else {
+    snprintf(out, size, "OPEN THE ADDRESS");
+  }
+}
+
+// A QR code is dark modules on a light field, whatever the theme: a scanner
+// reads contrast, not colour, and a white block on a black panel is the most
+// reliable thing a 2.8-inch screen can show.
+void drawQr(int x, int y, int scale, const char* text) {
+  const int version = 3;
+  uint8_t* data = static_cast<uint8_t*>(malloc(qrcode_getBufferSize(version)));
+  if (data == nullptr) return;
+  QRCode code;
+  if (qrcode_initText(&code, data, version, ECC_MEDIUM, text) == 0) {
+    const int quiet = 2 * scale;  // two modules of margin, which is what a scanner wants
+    const int box = code.size * scale + 2 * quiet;
+    gfx->fillRect(x, y, box, box, COL_WHITE);
+    for (int row = 0; row < code.size; ++row) {
+      int start = -1;
+      for (int col = 0; col <= code.size; ++col) {
+        const bool dark = col < code.size && qrcode_getModule(&code, col, row);
+        if (dark && start < 0) start = col;
+        if (!dark && start >= 0) {
+          gfx->fillRect(x + quiet + start * scale, y + quiet + row * scale,
+                        (col - start) * scale, scale, COL_BLACK);
+          start = -1;
+        }
+      }
+    }
+  }
+  free(data);
+}
+
+static uint32_t installSubKey = 0, installStatusKey = 0;
+
+// One line that ticks over as a computer works through the steps, rewritten
+// in place and only when one of them changes. On the hotspot the first step is
+// joining it; on a home network there is nothing to join, so it is the page.
+void drawInstallStatus(bool force) {
+  const bool hotspot = portalMode() == PortalMode::HOTSPOT;
+  const bool first = hotspot ? portalClients() > 0 : portalPageOpened();
+  const bool script = portalSetupFetched();
+  const bool agent = portalAgentFetched();
+  const uint32_t key = (first ? 1u : 0u) | (script ? 2u : 0u) | (agent ? 4u : 0u) |
+                       (hotspot ? 8u : 0u) | 0x100u;
+  if (!force && key == installStatusKey) return;
+  installStatusKey = key;
+  const char* labels[3] = {hotspot ? "JOINED" : "PAGE", "SCRIPT", "AGENT"};
+  const bool done[3] = {first, script, agent};
+  gfx->startWrite();
+  opaqueText = true;
+  for (int i = 0; i < 3; ++i) {
+    char text[24];
+    snprintf(text, sizeof(text), "%-7s%s", labels[i], done[i] ? "YES" : "-");
+    printSmall(6 + i * 106, 182, text, 17, done[i] ? viewInk() : COL_MUTED);
+  }
+  opaqueText = false;
+  gfx->endWrite();
+}
+
+// An address is the thing someone types, so it is drawn at body size; only an
+// address too long for the column drops to the small face.
+void drawAddressText(int x, int y, const char* text) {
+  if (strlen(text) <= 14) printClipped(x, y, text, 28, COL_WHITE);
+  else printClipped(x, y, text, 28, COL_WHITE, 1);
+}
+
+void renderInstall() {
+  char subtitle[32];
+  uint16_t colour;
+  installSubtitle(subtitle, sizeof(subtitle), colour);
+  drawHeader("SETUP");
+  installSubKey = hashText(subtitle, colour);
+  drawSubtitle(subtitle, colour);
+  installStateShown = installStateNow();
+
+  const PortalMode mode = portalMode();
+  if (mode == PortalMode::HOTSPOT || mode == PortalMode::LAN) {
+    char payload[64];
+    // On the hotspot the code joins the network; on a home network it opens
+    // the page. Either way a phone does the next step by itself.
+    if (mode == PortalMode::HOTSPOT) {
+      snprintf(payload, sizeof(payload), "WIFI:T:WPA;S:%s;P:%s;;", portalSsid(), portalKey());
+    } else {
+      snprintf(payload, sizeof(payload), "%s", portalUrl());
+    }
+    drawQr(6, 42, 4, payload);
+    const int x = 146;
+    if (mode == PortalMode::HOTSPOT) {
+      printSmall(x, 44, "NETWORK", 28, COL_MUTED);
+      printClipped(x, 54, portalSsid(), 26, COL_WHITE);
+      printSmall(x, 72, "KEY", 28, COL_MUTED);
+      tracked(x, 82, portalKey(), COL_WHITE, 3, 8);
+      printSmall(x, 110, "THEN OPEN", 28, COL_MUTED);
+      drawAddressText(x, 120, portalAddress());
+      printSmall(x, 138, "CODE", 28, COL_MUTED);
+      tracked(x, 148, portalCode(), COL_WHITE, 3, 6);
+    } else {
+      printSmall(x, 44, "WI-FI", 28, COL_MUTED);
+      printClipped(x, 54, portalSsid(), 26, COL_WHITE);
+      printSmall(x, 72, "ADDRESS", 28, COL_MUTED);
+      drawAddressText(x, 82, portalAddress());
+      printSmall(x, 100, "OR NAME", 28, COL_MUTED);
+      printClipped(x, 110, portalHostName()[0] ? portalHostName() : "-", 28, COL_WHITE);
+      printSmall(x, 128, "CODE", 28, COL_MUTED);
+      tracked(x, 138, portalCode(), COL_WHITE, 3, 6);
+    }
+    installStatusKey = 0;
+    drawInstallStatus(true);
+    char line[64];
+    snprintf(line, sizeof(line), "Open %s", portalUrl());
+    printSmall(6, 194, line, 52, COL_PALE);
+    snprintf(line, sizeof(line), "curl -fsSL %s/i | bash", portalUrl());
+    printSmall(6, 204, line, 52, COL_PALE);
+  } else if (mode == PortalMode::CONNECTING) {
+    printSmall(16, 64, "Joining your saved Wi-Fi network:", 52, COL_PALE);
+    printClipped(16, 80, portalSsid(), 44, COL_WHITE);
+    printSmall(16, 108, "If it does not answer, the CYD starts its", 52, COL_PALE);
+    printSmall(16, 120, "own hotspot instead.", 52, COL_PALE);
+  } else if (installLive()) {
+    tracked(16, 70, "THIS COMPUTER IS SET UP", viewInk(), TEXT, 24);
+    printSmall(16, 100, "The agent is running and the CYD is showing it.", 52, COL_PALE);
+    printSmall(16, 116, "Nothing to install. Unplug and replug later and", 52, COL_PALE);
+    printSmall(16, 128, "it reconnects by itself.", 52, COL_PALE);
+    printSmall(16, 152, "To set up another computer, tap START.", 52, COL_PALE);
+  } else {
+    printSmall(16, 64, "Tap START to set up a new computer. The CYD", 52, COL_PALE);
+    printSmall(16, 76, "joins your saved Wi-Fi, or starts its own hotspot", 52, COL_PALE);
+    printSmall(16, 88, "if it cannot.", 52, COL_PALE);
+  }
+  drawNav();
+}
+
+void uiRefreshInstall() {
+  char subtitle[32];
+  uint16_t colour;
+  installSubtitle(subtitle, sizeof(subtitle), colour);
+  const uint32_t key = hashText(subtitle, colour);
+  if (key != installSubKey) {
+    installSubKey = key;
+    gfx->startWrite();
+    opaqueText = true;
+    printClipped(5, SUBTITLE_Y, subtitle, 40, colour);
+    opaqueText = false;
+    gfx->endWrite();
+  }
+  if (portalMode() == PortalMode::HOTSPOT || portalMode() == PortalMode::LAN) {
+    drawInstallStatus(false);
+  }
+}
+
 // ----------------------------------------------------------------- settings
 
 void renderSettings() {
@@ -1667,10 +1854,15 @@ void renderSettings() {
   int y = CONTENT_Y;
 
   y = sectionSlab(y, "NETWORK", viewHue());
-  if (portalRunning()) {
-    printSmall(7, y, "SETUP AP: CYD-INSPECTOR", 52, viewInk());
+  if (portalMode() == PortalMode::HOTSPOT) {
+    snprintf(line, sizeof(line), "JOIN %s  KEY %s", portalSsid(), portalKey());
+    printSmall(7, y, line, 52, viewInk());
     y += 10;
-    printSmall(7, y, "Open http://192.168.4.1 on your phone", 52, COL_PALE);
+    snprintf(line, sizeof(line), "Then open %s/wifi", portalUrl());
+    printSmall(7, y, line, 52, COL_PALE);
+  } else if (portalMode() == PortalMode::LAN) {
+    snprintf(line, sizeof(line), "Open %s/wifi", portalUrl());
+    printSmall(7, y, line, 52, viewInk());
   } else if (WiFi.status() == WL_CONNECTED) {
     snprintf(line, sizeof(line), "%s", WiFi.SSID().c_str());
     printSmall(7, y, line, 52, COL_PALE);
@@ -1902,11 +2094,13 @@ void uiBegin() {
 }
 
 // True once the panel has waited long enough with no host to be worth
-// offering the probe. The dashboard turns its subtitle into that offer, and
-// main.cpp turns the same strip into a touch target.
-bool uiProbeOffered() {
+// offering setup: the agent that reports this computer's readings is not
+// running, or was never installed. The dashboard turns its subtitle into that
+// offer, and main.cpp turns the same strip into a touch target. The port probe
+// is one tap further on, from the setup screen.
+bool uiSetupOffered() {
   if (displayed().host.valid || hostLink.snapshots > 0) return false;
-  return millis() > PROBE_OFFER_MS;
+  return millis() > SETUP_OFFER_MS;
 }
 
 void uiProbeBusy(const char* message) {
@@ -1981,6 +2175,18 @@ int uiNavLabels(const char* labels[4], uint16_t colours[4]) {
       labels[0] = "BACK"; colours[0] = viewInk();
       labels[1] = "WI-FI"; colours[1] = viewInk();
       labels[2] = "INFO"; colours[2] = viewInk();
+      labels[3] = "SETUP"; colours[3] = viewInk();
+      return 4;
+    case View::INSTALL:
+      labels[0] = "BACK"; colours[0] = viewInk();
+      labels[1] = portalRunning() ? "STOP" : "START";
+      colours[1] = portalRunning() ? COL_AMBER : viewInk();
+      // Pick the network: from the hotspot it tries the saved Wi-Fi again, from
+      // the saved Wi-Fi it starts the hotspot so a different one can be chosen.
+      labels[2] = "WI-FI"; colours[2] = viewInk();
+      // The probe lives here: it is for when the cable carries something that
+      // is not this agent.
+      labels[3] = "PROBE"; colours[3] = COL_GREEN;
       return 4;
     case View::PROBE:
       labels[0] = "BACK"; colours[0] = COL_GREEN;
@@ -2011,6 +2217,7 @@ void renderCurrentView() {
     case View::SCHEMATIC: renderSchematic(); break;
     case View::NETWORK: renderNetwork(); break;
     case View::NET_DEVICE: renderNetDevice(); break;
+    case View::INSTALL: renderInstall(); break;
     default: break;
   }
 }
@@ -2024,6 +2231,8 @@ void uiRender() {
 }
 
 void uiRefreshNetworkView() { uiRefreshNetwork(); }
+bool uiInstallNeedsRender() { return installStateNow() != installStateShown; }
+void uiRefreshInstallView() { uiRefreshInstall(); }
 
 void uiRefreshProbe() {
   gfx->startWrite();

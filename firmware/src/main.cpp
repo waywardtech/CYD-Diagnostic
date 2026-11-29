@@ -86,6 +86,13 @@ void goTo(View next) {
   // An autobaud pass can leave the port at something other than 115200, and
   // the agent link only speaks at 115200. Leaving the probe puts it back.
   if (view == View::PROBE && next != View::PROBE) probeRestoreBaud();
+  // The setup network is up only while someone is looking at the screen that
+  // explains it, so it is never left running by accident.
+  if (portalRunning() && next != View::INSTALL && next != View::SETTINGS) stopPortal();
+  if (next == View::INSTALL && !portalRunning() && hostLink.state != LinkState::LIVE) {
+    if (lanBusy()) lanCancel();  // the survey needs the Wi-Fi radio the network takes over
+    startPortal();
+  }
   view = next;
   uiResetScroll();
   uiRender();
@@ -106,8 +113,8 @@ void handleDashboardTouch(int x, int y) {
     return;
   }
   // While the panel is offering the probe, the prompt line is a button.
-  if (uiProbeOffered() && y >= SUBTITLE_Y - 4 && y < CONTENT_Y) {
-    goTo(View::PROBE);
+  if (uiSetupOffered() && y >= SUBTITLE_Y - 4 && y < CONTENT_Y) {
+    goTo(View::INSTALL);
     return;
   }
   int tile = uiTileHit(x, y);
@@ -306,8 +313,36 @@ void handleSettingsTouch(int x, int y) {
   int nav = uiNavHit(x, y);
   switch (nav) {
     case 0: goTo(View::MENU); break;
-    case 1: if (!portalRunning()) startPortal(); uiRender(); break;
+    case 1: startHotspot(); uiRender(); break;  // the Wi-Fi form lives on the hotspot
     case 2: runResearch(displayed().host); uiRender(); break;
+    case 3: goTo(View::INSTALL); break;
+    default: break;
+  }
+}
+
+void handleInstallTouch(int x, int y) {
+  switch (uiNavHit(x, y)) {
+    case 0: goTo(View::DASHBOARD); break;
+    case 1:
+      if (portalRunning()) {
+        stopPortal();
+      } else {
+        if (lanBusy()) lanCancel();
+        startPortal();
+      }
+      uiRender();
+      break;
+    case 2:
+      if (portalMode() == PortalMode::HOTSPOT) {
+        stopPortal();  // try the saved Wi-Fi again
+        startPortal();
+      } else {
+        if (lanBusy()) lanCancel();
+        startHotspot();  // so a different network can be chosen
+      }
+      uiRender();
+      break;
+    case 3: goTo(View::PROBE); break;
     default: break;
   }
 }
@@ -334,6 +369,7 @@ void handleTouch() {
     case View::EVENTS: if (uiNavHit(x, y) == 0) goTo(View::MENU); break;
     case View::SETTINGS: handleSettingsTouch(x, y); break;
     case View::NETWORK: handleNetworkTouch(x, y); break;
+    case View::INSTALL: handleInstallTouch(x, y); break;
     case View::NET_DEVICE: handleNetDeviceTouch(x, y); break;
     case View::PROBE: handleProbeTouch(x, y); break;
     default: break;
@@ -482,6 +518,20 @@ void loop() {
   if (view == View::NETWORK && now - lastRepaintAt >= LIST_REDRAW_MIN_MS) {
     lastRepaintAt = now;
     uiRefreshNetworkView();
+  }
+  // The setup screen follows a computer through joining and fetching. When an
+  // agent first starts talking while the setup network is up, the job is done:
+  // the network comes down and the screen says so.
+  if (view == View::INSTALL) {
+    static bool wasLive = false;
+    const bool live = hostLink.state == LinkState::LIVE;
+    if (live && !wasLive && portalRunning()) stopPortal();
+    wasLive = live;
+    if (now - lastRepaintAt >= LIST_REDRAW_MIN_MS) {
+      lastRepaintAt = now;
+      if (uiInstallNeedsRender()) uiRender();
+      else uiRefreshInstallView();
+    }
   }
   if (repaintPending && now - lastRepaintAt >= LIST_REDRAW_MIN_MS) {
     repaintPending = false;
