@@ -1,5 +1,7 @@
 # CYD System Inspector
 
+[![CI](https://github.com/waywardtech/CYD-Diagnostic/actions/workflows/ci.yml/badge.svg)](https://github.com/waywardtech/CYD-Diagnostic/actions/workflows/ci.yml)
+
 **A pocket, USB-powered front panel for computers that have no screen.**
 
 Plug a Cheap Yellow Display (ESP32-2432S028R) into a prepared computer, Libre
@@ -661,3 +663,7 @@ the CYD's own NVS and never leave it.
 - Fingerprints are evidence, not identification. `CISCO IOS` at 75% means the
   stream contains strings a Cisco switch emits — which a terminal server
   relaying one also does.
+
+## License
+
+[MIT License](LICENSE) © 2026 Daniel Teixeira-Gomes.
