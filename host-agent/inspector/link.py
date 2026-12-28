@@ -52,12 +52,16 @@ class Settings:
 @dataclass
 class _Job:
     kind: str
-    note: str = ""
+    session: _ScanState
 
 
 @dataclass
 class _ScanState:
     counter: int = 0
+    pending: set[str] = field(default_factory=set)
+    last: dict[str, float] = field(default_factory=dict)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    outbox: queue.Queue[dict[str, Any]] = field(default_factory=lambda: queue.Queue(maxsize=400))
     fingerprint: dict[str, set[str]] = field(default_factory=dict)
 
 
@@ -154,14 +158,11 @@ class Agent:
         self.log = log or (lambda message: print(message, file=sys.stderr))
         self.collector = Collector(settings.include_processes)
         self.options = diagnostics.Options(net_checks=settings.net_checks, deep=settings.deep)
-        self._outbox: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=400)
         self._jobs: queue.Queue[_Job] = queue.Queue()
         self._stop = threading.Event()
         self._scan = _ScanState()
         self._worker: threading.Thread | None = None
         self._rx = bytearray()
-        self._last_inventory = 0.0
-        self._last_diagnostic = 0.0
 
     # -- worker ------------------------------------------------------------
 
@@ -171,6 +172,15 @@ class Agent:
         self._worker = threading.Thread(target=self._worker_loop, name="inspector-scan", daemon=True)
         self._worker.start()
 
+    def _request_scan(self, kind: str, *, due_before: float | None = None) -> None:
+        session = self._scan
+        with session.lock:
+            if due_before is not None and session.last.get(kind, float("inf")) > due_before:
+                return
+            if kind not in session.pending:
+                session.pending.add(kind)
+                self._jobs.put(_Job(kind, session))
+
     def _worker_loop(self) -> None:
         while not self._stop.is_set():
             try:
@@ -178,72 +188,77 @@ class Agent:
             except queue.Empty:
                 continue
             try:
+                if job.session is not self._scan:
+                    continue
                 if job.kind == "inventory":
-                    self._run_inventory()
+                    self._run_inventory(job.session)
                 elif job.kind == "diagnostic":
-                    self._run_diagnostic()
+                    self._run_diagnostic(job.session)
             except Exception as exc:  # noqa: BLE001 - a scan must not kill the agent
                 self.log(f"scan '{job.kind}' failed: {type(exc).__name__}: {exc}")
+            finally:
+                with job.session.lock:
+                    job.session.last[job.kind] = time.monotonic()
+                    job.session.pending.discard(job.kind)
+                self._jobs.task_done()
 
-    def _emit(self, record: dict[str, Any]) -> None:
+    def _emit(self, session: _ScanState, record: dict[str, Any]) -> None:
         try:
             protocol.validate(record)
         except ValueError as exc:
             self.log(f"dropping malformed record: {exc}")
             return
         try:
-            self._outbox.put_nowait(record)
+            session.outbox.put_nowait(record)
         except queue.Full:
             # The CYD is not draining (unplugged mid-scan). Drop the oldest.
             try:
-                self._outbox.get_nowait()
-                self._outbox.put_nowait(record)
+                session.outbox.get_nowait()
+                session.outbox.put_nowait(record)
             except (queue.Empty, queue.Full):
                 pass
 
-    def _run_inventory(self) -> None:
-        self._scan.counter += 1
-        scan = self._scan.counter
+    def _run_inventory(self, session: _ScanState) -> None:
+        session.counter += 1
+        scan = session.counter
         collected = inventory.collect_all(refresh=True)
         counts = {group: len(entry["items"]) for group, entry in collected.items() if entry["items"]}
-        self._emit(protocol.inventory_summary(scan, counts, inventory.total_devices(collected)))
-        changes = self._diff_inventory(collected)
+        self._emit(session, protocol.inventory_summary(scan, counts, inventory.total_devices(collected)))
+        changes = self._diff_inventory(session, collected)
         for group in inventory.GROUPS:
             entry = collected.get(group) or {"items": [], "overflow": 0}
             if not entry["items"]:
                 continue
             for page in protocol.inventory_pages(scan, group, entry["items"], entry["overflow"]):
-                self._emit(page)
+                self._emit(session, page)
         for change in changes[:12]:
-            self._emit(change)
-        self._last_inventory = time.monotonic()
+            self._emit(session, change)
 
-    def _diff_inventory(self, collected: dict[str, Any]) -> list[dict[str, Any]]:
+    def _diff_inventory(self, session: _ScanState, collected: dict[str, Any]) -> list[dict[str, Any]]:
         """Report hotplug events so the CYD can announce what just appeared."""
         events: list[dict[str, Any]] = []
         fresh: dict[str, set[str]] = {
             group: {row["name"] for row in entry["items"]}
             for group, entry in collected.items()
         }
-        if self._scan.fingerprint:
+        if session.fingerprint:
             for group, names in fresh.items():
-                previous = self._scan.fingerprint.get(group, set())
+                previous = session.fingerprint.get(group, set())
                 for name in sorted(names - previous):
                     events.append({"v": protocol.PROTOCOL_VERSION, "type": "event", "kind": "attach",
                                    "group": group, "name": name, "ts": utc_now()})
                 for name in sorted(previous - names):
                     events.append({"v": protocol.PROTOCOL_VERSION, "type": "event", "kind": "detach",
                                    "group": group, "name": name, "ts": utc_now()})
-        self._scan.fingerprint = fresh
+        session.fingerprint = fresh
         return events
 
-    def _run_diagnostic(self) -> None:
-        self._scan.counter += 1
+    def _run_diagnostic(self, session: _ScanState) -> None:
+        session.counter += 1
         results = diagnostics.run_all(self.options)
         summary = diagnostics.summarise(results)
-        for page in protocol.diagnostic_pages(self._scan.counter, results, summary):
-            self._emit(page)
-        self._last_diagnostic = time.monotonic()
+        for page in protocol.diagnostic_pages(session.counter, results, summary):
+            self._emit(session, page)
 
     # -- serial ------------------------------------------------------------
 
@@ -286,9 +301,9 @@ class Agent:
             self._send(port, protocol.ack(name))
             return
         if name == "inventory":
-            self._jobs.put(_Job("inventory"))
+            self._request_scan("inventory")
         elif name == "diagnose":
-            self._jobs.put(_Job("diagnostic"))
+            self._request_scan("diagnostic")
         elif name == "sample_interval":
             try:
                 seconds = float(message.get("seconds", self.settings.interval))
@@ -316,10 +331,14 @@ class Agent:
             # The CYD resets when the port opens; give its boot screen a moment
             # so the hello is not lost in the bootloader banner.
             time.sleep(0.4)
+            # In-flight scans retain their old outbox. Never mix pages or
+            # partial commands from a previous connection with this one.
+            self._scan = _ScanState()
+            self._rx.clear()
             port.reset_input_buffer()
             self._send_hello(port)
-            self._jobs.put(_Job("inventory"))
-            self._jobs.put(_Job("diagnostic"))
+            self._request_scan("inventory")
+            self._request_scan("diagnostic")
             next_sample = time.monotonic()
             while not self._stop.is_set():
                 now = time.monotonic()
@@ -344,33 +363,28 @@ class Agent:
         """
         for _ in range(budget):
             try:
-                record = self._outbox.get_nowait()
+                record = self._scan.outbox.get_nowait()
             except queue.Empty:
                 return
             self._send(port, record)
 
     def _schedule_periodic(self, now: float) -> None:
-        if self.settings.inventory_period > 0 and now - self._last_inventory >= self.settings.inventory_period:
-            self._last_inventory = now  # set first so a slow scan cannot pile up
-            self._jobs.put(_Job("inventory"))
-        if self.settings.diagnostic_period > 0 and now - self._last_diagnostic >= self.settings.diagnostic_period:
-            self._last_diagnostic = now
-            self._jobs.put(_Job("diagnostic"))
+        for kind, period in (("inventory", self.settings.inventory_period),
+                             ("diagnostic", self.settings.diagnostic_period)):
+            if period > 0:
+                self._request_scan(kind, due_before=now - period)
 
     def run(self) -> int:
         """Run once, or reconnect forever when --watch is set."""
-        while True:
+        while not self._stop.is_set():
             try:
                 return self.stream_once()
             except (serial.SerialException, OSError, RuntimeError) as exc:
                 if not self.settings.watch:
                     raise
                 self.log(f"System Inspector: waiting for CYD ({exc})")
-                # A reconnect means the CYD rebooted: force fresh scans.
-                self._last_inventory = 0.0
-                self._last_diagnostic = 0.0
-                self._scan.fingerprint = {}
-                time.sleep(3)
+                self._stop.wait(3)
+        return 0
 
     def stop(self) -> None:
         self._stop.set()
